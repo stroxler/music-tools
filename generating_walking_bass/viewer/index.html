@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Walking Bass Lab · Listening room</title>
+<link rel="stylesheet" href="lab.css">
+</head>
+<body>
+<header class="top"><nav aria-label="Main navigation">
+  <a class="brand" href="../site/index.html">Walking Bass Lab</a>
+  <a href="../site/index.html#demos">All demos</a>
+  <a href="../site/index.html#models">Models &amp; math</a>
+  <a href="../site/index.html#bibliography">Bibliography</a>
+</nav></header>
+<main class="player">
+  <p class="eyebrow">Listening room</p>
+  <h1 id="demo-title">Walking Bass Lab</h1>
+  <p id="demo-intro">Play the hand-written preview or load your own samples. Settings with a chord chart show chord symbols and can play a chord pad. All playback is local.</p>
+  <p id="demo-source" hidden><a id="demo-code">Generator code</a><span id="demo-curves" hidden> · <a href="../site/training-curves.html">Training curves</a></span></p>
+  <p id="demo-picker" hidden><label>Demo <select id="demo"></select></label></p>
+  <label for="files">Load demo JSON or <code>*-samples.json</code> files:</label>
+  <input id="files" type="file" accept=".json,application/json" multiple>
+  <button id="save-demo" type="button" hidden>Save demo JSON</button>
+  <div class="controls">
+    <label>Setting <select id="model"></select></label>
+    <label>Clip <select id="clip"></select></label>
+    <label>Tempo <input id="tempo" type="number" min="40" max="260" value="175" style="width: 4em"> BPM</label>
+    <label>Sound <select id="sound">
+      <option value="acoustic_bass">Upright bass</option>
+      <option value="electric_bass_finger">Fingered electric bass</option>
+      <option value="synth">Bright synth</option>
+    </select></label>
+    <label><input id="octave" type="checkbox"> Listen an octave up</label>
+    <label><input id="chords" type="checkbox" autocomplete="off"> Play chord pad</label>
+    <button id="play" type="button">Play</button>
+    <button id="stop" type="button" disabled>Stop</button>
+  </div>
+  <section id="setting-note" class="setting-note" aria-label="About this setting" aria-live="polite" hidden>
+    <strong>About this setting</strong><p id="model-description"></p><p id="clip-description" hidden></p>
+  </section>
+  <p id="practice-guide" hidden></p>
+  <p id="status" role="status">If the controls stay empty, open this file in a browser rather than an editor preview.</p>
+  <div id="score" class="score" role="img" aria-label="Bass-clef notation"></div>
+  <details><summary>Pitches (concert MIDI)</summary><p class="pitch-list" id="pitches"></p></details>
+  <p>Upright and electric bass: Frank Wen’s FluidR3 GM, MP3 notes from <a href="https://gleitz.github.io/midi-js-soundfonts/">MIDI.js Soundfonts</a> (<a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a>). The viewer repitches nearby samples and adds a little treble for clarity.</p>
+</main>
+<!-- VexFlow and the soundfont anchors are bundled. No CDN or server is needed. -->
+<script src="vexflow.js"></script>
+<script src="sample-data.js"></script>
+<script src="demo-data.js"></script>
+<script src="soundfonts.js"></script>
+<script src="audio.js"></script>
+<script src="viewer.js"></script>
+</body>
+</html>
