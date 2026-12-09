@@ -7,10 +7,12 @@ import json
 from pathlib import Path
 from time import perf_counter
 
-import torch
-from torch import Tensor
+import jax
+from jax import Array
+from jax import numpy as jnp
 
-from .models import BOS, make_model
+from .checkpoint import load_model
+from .models import BOS
 from .prepare import Chord
 from .steer import (
     AUTUMN_LEAVES_CHORUS_START,
@@ -34,34 +36,33 @@ def backward_chart(chart: list[list[Chord]]) -> list[list[Chord]]:
     return [full[start : start + 4] for start in range(0, len(full), 4)]
 
 
-def style_counts(clips: Tensor, chart: list[list[Chord]]) -> dict:
-    motion = clips.diff(dim=1)
+def style_counts(clips: Array, chart: list[list[Chord]]) -> dict:
+    motion = jnp.diff(clips, axis=1)
     approaches = motion[:, 3::4]  # Includes the sounded next-chorus downbeat.
-    chromatic = approaches.abs() == 1
+    chromatic = jnp.abs(approaches) == 1
     triads = [triad(bar[3]) for bar in chart[:-1]]
-    color = torch.tensor(
+    color = jnp.asarray(
         [
             [pitch % 12 not in tones for pitch, tones in zip(row, triads, strict=True)]
             for row in clips[:, 3::4].tolist()
         ]
     )
     # Compare both direction and size; none of these is a quality metric.
-    runs = motion.reshape(len(clips), -1, 4).sign()
-    turns = (runs[:, :, :-1] * runs[:, :, 1:] < 0).any(dim=-1)
+    runs = jnp.sign(motion.reshape(len(clips), -1, 4))
+    turns = (runs[:, :, :-1] * runs[:, :, 1:] < 0).any(axis=-1)
+
+    def pct(mask: Array) -> float:
+        return round(float(mask.astype(jnp.float32).mean()) * 100, 1)
+
     return dict(
-        semitone_approach_pct=round(chromatic.float().mean().item() * 100, 1),
-        ascending_semitone_pct=round((approaches == 1).float().mean().item() * 100, 1),
-        descending_semitone_pct=round(
-            (approaches == -1).float().mean().item() * 100, 1
-        ),
-        nontriad_semitone_pickup_pct=round(
-            (color & chromatic).float().mean().item() * 100, 1
-        ),
-        contour_turn_pct=round(turns.float().mean().item() * 100, 1),
+        semitone_approach_pct=pct(chromatic),
+        ascending_semitone_pct=pct(approaches == 1),
+        descending_semitone_pct=pct(approaches == -1),
+        nontriad_semitone_pickup_pct=pct(color & chromatic),
+        contour_turn_pct=pct(turns),
     )
 
 
-@torch.inference_mode()
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scores", type=Path)
@@ -69,7 +70,6 @@ def main() -> None:
     parser.add_argument("backward", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
-    torch.set_num_threads(2)
     forward, backward = (
         json.loads((directory / "metrics.json").read_text())
         for directory in (args.forward, args.backward)
@@ -97,11 +97,8 @@ def main() -> None:
     )
     chart = chart_excerpt(scores["Autumn-Leaves"], AUTUMN_LEAVES_CHORUS_START)
     context = forward["context"]
-    model = make_model("gpt", context)
-    model.load_state_dict(
-        torch.load(args.forward / "gpt.pt", weights_only=True, map_location="cpu")
-    )
-    planner = Sampler(model, context, harmony, 96)
+    forward_gpt = load_model(args.forward, "gpt", context)
+    planner = Sampler(forward_gpt, context, harmony, 96)
     initial = planner.initial(chart, 8, 617)
     skeleton = planner.skeleton(initial, chart, 618)
     audition = []
@@ -119,18 +116,19 @@ def main() -> None:
             (False, args.forward, forward),
             (True, args.backward, backward),
         ):
-            model = make_model(name, context)
-            model.load_state_dict(
-                torch.load(path / f"{name}.pt", weights_only=True, map_location="cpu")
+            model = (
+                forward_gpt
+                if name == "gpt" and not reverse
+                else load_model(path, name, context)
             )
             sampler = Sampler(model, context, harmony, 96)
-            oriented_skeleton = skeleton.flip((1,)) if reverse else skeleton
-            start = torch.cat(
+            oriented_skeleton = jnp.flip(skeleton, axis=1) if reverse else skeleton
+            start = jnp.concatenate(
                 (
-                    torch.full_like(oriented_skeleton[:, :1], BOS),
+                    jnp.full_like(oriented_skeleton[:, :1], BOS),
                     oriented_skeleton[:, :1],
                 ),
-                dim=1,
+                axis=1,
             )
             oriented_chart = backward_chart(chart) if reverse else chart
             begin = perf_counter()
@@ -142,9 +140,10 @@ def main() -> None:
                 harmonic_fills=True,
                 backward_meter=reverse,
             )
+            jax.block_until_ready(notes)
             seconds = perf_counter() - begin
-            clips = notes.flip((1,)) if reverse else notes
-            torch.testing.assert_close(clips[:, ::4], skeleton)
+            clips = jnp.flip(notes, axis=1) if reverse else notes
+            assert bool(jnp.array_equal(clips[:, ::4], skeleton))
             assert clips.shape == (8, 129)
             label = name.upper() + (" · backward" if reverse else " · forward")
             audition.append(dict(label=label, clips=clips.tolist()))

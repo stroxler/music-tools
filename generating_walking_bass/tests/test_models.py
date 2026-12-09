@@ -1,13 +1,18 @@
 from pathlib import Path
 from zipfile import ZipFile
 
+import jax
+import numpy as np
+import optax
 import pytest
-import torch
+from jax import numpy as jnp, random
 
-from walking_bass.diffusion import corrupt, denoise
+from walking_bass.augment import FOURTH, HIGH_D, LOW_E, transpose_batch
+from walking_bass.diffusion import corrupt, denoise, training_example
 from walking_bass.models import (
     BOS,
     MASK,
+    PitchModel,
     join_heads,
     make_model,
     note_losses,
@@ -15,65 +20,102 @@ from walking_bass.models import (
     split_heads,
 )
 from walking_bass.prepare import prepare
-from walking_bass.train import MODELS, Track, batch_loss, sample, split_windows
-
-
-def setup_module() -> None:
-    torch.set_num_threads(1)
+from walking_bass.train import MODELS, Track, make_train_step, sample, split_windows
 
 
 def test_shape_and_time_alignment() -> None:
-    notes = torch.tensor([[43, 45, 47], [42, 41, 38]])
-    torch.testing.assert_close(
-        previous_notes(notes), torch.tensor([[BOS, 43, 45], [BOS, 42, 41]])
+    notes = jnp.array([[43, 45, 47], [42, 41, 38]])
+    np.testing.assert_array_equal(
+        previous_notes(notes), jnp.array([[BOS, 43, 45], [BOS, 42, 41]])
     )
-    logits = torch.zeros(2, 3, 128).scatter(-1, notes.unsqueeze(-1), 20)
+    logits = 20 * jax.nn.one_hot(notes, 128)
     assert float(note_losses(logits, notes).max()) < 1e-5
-    channels = torch.randn(2, 7, 48)
+    channels = random.normal(random.key(7), (2, 7, 48))
     assert split_heads(channels).shape == (2, 3, 7, 16)
-    torch.testing.assert_close(join_heads(split_heads(channels)), channels)
+    np.testing.assert_array_equal(join_heads(split_heads(channels)), channels)
 
 
 @pytest.mark.parametrize("name", ("mlp", "gru", "gpt"))
 def test_no_future_leakage(name: str) -> None:
-    model = make_model(name, 16).eval()
-    prefix = torch.tensor([[BOS, 40, 42, 43]])
-    one = torch.cat((prefix, torch.tensor([[44, 45, 46]])), dim=1)
-    two = torch.cat((prefix, torch.tensor([[30, 31, 32]])), dim=1)
-    torch.testing.assert_close(model(one)[:, :4], model(two)[:, :4])
+    model = make_model(name, 16, random.key(29))
+    one = jnp.array([[BOS, 40, 42, 43, 44, 45, 46]])
+    two = jnp.array([[BOS, 40, 42, 43, 30, 31, 32]])
+    np.testing.assert_allclose(model(one)[:, :4], model(two)[:, :4], atol=1e-6)
+
+
+def test_diffusion_can_use_notes_to_the_right() -> None:
+    model = make_model("diffusion", 16, random.key(29))
+    one = jnp.array([[MASK, 40, 42]])
+    two = jnp.array([[MASK, 40, 43]])
+    assert not np.allclose(model(one)[:, 0], model(two)[:, 0])
 
 
 def test_diffusion_masks_per_example_and_preserves_pins() -> None:
-    clean = torch.tensor([[40, 42, 43], [50, 51, 53]])
-    noise = torch.tensor([[0.1, 0.2, 0.9], [0.1, 0.2, 0.9]])
-    noisy, hidden = corrupt(clean, torch.tensor([[0.0], [0.5]]), noise)
-    torch.testing.assert_close(noisy, torch.tensor([[40, 42, 43], [MASK, MASK, 53]]))
-    model = make_model("diffusion", 16).eval()
-    result = denoise(model, noisy, torch.Generator().manual_seed(14))
-    torch.testing.assert_close(result[~hidden], clean[~hidden])
+    clean = jnp.array([[40, 42, 43], [50, 51, 53]])
+    noise = jnp.array([[0.1, 0.2, 0.9], [0.1, 0.2, 0.9]])
+    noisy, hidden = corrupt(clean, jnp.array([[0.0], [0.5]]), noise)
+    np.testing.assert_array_equal(noisy, [[40, 42, 43], [MASK, MASK, 53]])
+    model = make_model("diffusion", 16, random.key(29))
+    result = jax.jit(lambda m, n, k: denoise(m, n, k))(model, noisy, random.key(14))
+    np.testing.assert_array_equal(jnp.where(hidden, clean, result), clean)
     assert bool(((0 <= result) & (result < 128)).all())
+
+
+def test_denoise_does_not_revise_earlier_reveals() -> None:
+    def count_model(notes):
+        # Every remaining mask gets a proposal equal to the current mask count.
+        # A decoder that keeps revising would end with a single proposed value.
+        remaining = (notes == MASK).sum(axis=1, keepdims=True)
+        at_proposal = jnp.arange(128) == remaining[:, :, None]
+        return jnp.where(at_proposal, 0.0, -jnp.inf).repeat(notes.shape[1], axis=1)
+
+    notes = jnp.full((1, 32), MASK).at[0, 0].set(40)
+    result = denoise(count_model, notes, random.key(14), steps=2)
+    assert result[0, 0] == 40
+    assert result[0, 1:].max() == 31
+    assert 0 < result[0, 1:].min() < 31
+
+
+def test_diffusion_occasionally_starts_fully_masked() -> None:
+    clean = jnp.full((256, 32), 40)
+    example = jax.jit(lambda notes, key: training_example(notes, key))
+    noisy, hidden = example(clean, random.key(41))
+    np.testing.assert_array_equal(noisy, jnp.where(hidden, MASK, clean))
+    # With 32 positions, fully masked crops are not just near-certain coin tosses.
+    assert int(hidden.all(axis=1).sum()) > 16
+    assert bool(hidden.any(axis=1).any()) and bool((~hidden).any())
+
+
+def test_transposition_is_constant_per_crop_and_respects_range() -> None:
+    pitches = jnp.array([[28, 29, 32], [57, 61, 62], [20, 24, 26], [28, 62, 32]])
+    transpose = jax.jit(lambda notes, key: transpose_batch(notes, key))
+    for key in random.split(random.key(23), 12):
+        shifted, shifts = transpose(pitches, key)
+        assert shifts.shape == (4, 1)
+        assert bool((jnp.abs(shifts) <= FOURTH).all())
+        np.testing.assert_array_equal(shifted, pitches + shifts)
+        assert bool(((LOW_E <= shifted[:2]) & (shifted[:2] <= HIGH_D)).all())
+        np.testing.assert_array_equal(shifts[2:], [[0], [0]])
 
 
 @pytest.mark.parametrize("context", (16, 32))
 @pytest.mark.parametrize("name", MODELS)
 def test_optimizer_and_sampling_on_toy_notes(name: str, context: int) -> None:
-    torch.manual_seed(37)
-    model = make_model(name, context)
-    notes = torch.randint(34, 54, (3, context))
-    optimizer = torch.optim.AdamW(model.parameters())
-    first = next(model.parameters())
-    before = first.detach().clone()
-    loss = batch_loss(
-        model,
-        notes,
-        diffusion=name == "diffusion",
-        rng=torch.Generator().manual_seed(29),
+    model = make_model(name, context, random.key(37))
+    notes = random.randint(random.key(14), (3, context), 34, 54)
+    optimizer = optax.adamw(1e-3)
+    step = make_train_step(
+        optimizer, diffusion=name == "diffusion", transpose=True, batch_size=3
     )
-    assert bool(loss.isfinite())
-    loss.backward()
-    optimizer.step()
-    assert not torch.equal(before, first)
-    generated = sample(model, name, context, 37, count=3)
+    state = optimizer.init(jax.tree.leaves(model))
+    data_key, noise_key, shift_key = random.split(random.key(29), 3)
+    updated, _, value, _ = step(model, state, notes, data_key, noise_key, shift_key)
+    assert bool(jnp.isfinite(value))
+    assert any(
+        not np.array_equal(before, after)
+        for before, after in zip(jax.tree.leaves(model), jax.tree.leaves(updated), strict=True)
+    )
+    generated = sample(updated, name, context, 37, count=3)
     assert generated.shape == (3, context)
     assert bool(((0 <= generated) & (generated < 128)).all())
 

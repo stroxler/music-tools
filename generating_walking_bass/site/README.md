@@ -27,14 +27,15 @@ Clips are lists of 16, 32, 128, or 129 MIDI pitches. An optional shared `chart` 
 
 This step is for authors, not visitors. With the project environment active, install `site/requirements.txt`. Edit `site/overview.html.in` for the overview and its LaTeX equations. `python site/build.py` refreshes `site/index.html`, including the rendered equations. The source LaTeX is preserved in the MathML annotations.
 
-To refresh the audio data, use the forward checkpoint and corpus from the project README. Rerun the six auditions into one directory per demo as shown below. Edit `site/demo-notes.json` for the descriptions that appear when you pick a setting.
+On this branch, the checked-in viewer snapshot is still the Torch audition. To preview a freshly generated JAX run without overwriting it, assemble a standalone site inside the run directory:
 
 ```sh
 SCORES=/path/to/FiloBass_v1.0.0.zip
-RUN=run32
-REVERSE=reverse32
+RUN=run32-jax
+REVERSE=reverse32-jax
 DEMO_DATA="$RUN/site-data"
-python -m walking_bass.train corpus.json "$REVERSE" --context 32 --steps 3000 --threads 2 --transpose --backward --models gru gpt
+export JAX_PLATFORMS=cpu
+python -m walking_bass.train corpus.json "$REVERSE" --context 32 --steps 3000 --transpose --backward --models gru gpt
 python -m walking_bass.curves "$RUN/metrics.json" "$RUN/loss.html"
 
 python -m walking_bass.practice "$SCORES" "$RUN" "$DEMO_DATA/restricted-practice"
@@ -43,7 +44,10 @@ python -m walking_bass.strategic_practice "$SCORES" "$RUN" "$DEMO_DATA/strategic
 python -m walking_bass.backward_audition "$SCORES" "$RUN" "$REVERSE" "$DEMO_DATA/forward-backward"
 python -m walking_bass.diffusion_bridges "$SCORES" "$RUN" "$DEMO_DATA/diffusion-bridges"
 python -m walking_bass.diffusion_schedules "$SCORES" "$RUN" "$DEMO_DATA/diffusion-reveal-order"
-python site/build.py --run "$RUN" --demo-data "$DEMO_DATA"
+mkdir "$RUN/preview"
+cp -R site viewer "$RUN/preview/"
+python "$RUN/preview/site/build.py" --run "$RUN" --demo-data "$DEMO_DATA"
+open "$RUN/preview/site/index.html"
 ```
 
 The snapshots include generated MIDI pitches, the audition chord chart, and the loss curves. They do not include the FiloBass archive, performance audio, or model checkpoints. Source links assume the project is merged at `stroxler/music-tools` → `main` → `generating_walking_bass/`.

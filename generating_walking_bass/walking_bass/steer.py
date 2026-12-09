@@ -11,25 +11,50 @@ from pathlib import Path, PurePosixPath
 from time import perf_counter
 from typing import TYPE_CHECKING
 
-import torch
-from torch import Tensor, nn
+import jax
+from jax import Array, lax, nn, random
+from jax import numpy as jnp
 
-from .models import BOS, make_model
-from .prepare import Beat, Chord, score_bytes, score_grid, xml_root
+from .checkpoint import load_model
 from .harmony import (
     HIGH as HIGH,
+)
+from .harmony import (
     LOW as LOW,
+)
+from .harmony import (
     PITCHES as PITCHES,
+)
+from .harmony import (
     PLAYABLE as PLAYABLE,
+)
+from .harmony import (
     Harmony as Harmony,
+)
+from .harmony import (
     quality,
 )
-from .probability import finish_mass as finish_mass, landing_mass
+from .models import BOS, PitchModel
+from .prepare import Beat, Chord, score_bytes, score_grid, xml_root
+from .probability import finish_mass as finish_mass
+from .probability import landing_mass
+from .sampling import KeyStream
 
 if TYPE_CHECKING:
     from shape_extensions import IntVar
 
-type NoteRule = Callable[[Tensor, Chord, int], Tensor]
+type NoteRule = Callable[[Array, Chord, int], Array]
+
+
+@jax.jit
+def _draw[Row: IntVar, Choice: IntVar](
+    weights: Array[[Row, Choice]], key: Array[[]]
+) -> tuple[Array[[Row, 1]], Array[[]]]:
+    valid = jnp.all(jnp.isfinite(weights) & (weights >= 0)) & jnp.all(
+        jnp.any(weights > 0, axis=-1)
+    )
+    choice = random.categorical(key, jnp.log(weights), mode="high")
+    return choice[:, None], valid
 
 
 @dataclass(frozen=True)
@@ -75,66 +100,108 @@ def full_bars(path: Path) -> dict[str, list[list[Beat]]]:
 
 class Sampler:
     def __init__(
-        self, model: nn.Module, context: int, harmony: Harmony, candidates: int
+        self, model: PitchModel, context: int, harmony: Harmony, candidates: int
     ):
-        self.model = model.eval()
+        self.model = model
         self.context = context
         self.harmony = harmony
         self.candidates = candidates
 
+    def _window[Clip: IntVar, Beat: IntVar](
+        self, prefix: Array[[Clip, Beat]]
+    ) -> tuple[Array[[Clip, int]], int]:
+        length = min(prefix.shape[1], self.context)
+        return jnp.pad(
+            prefix[:, -self.context :],
+            ((0, 0), (0, self.context - length)),
+            constant_values=BOS,
+        ), length
+
     def probabilities[Clip: IntVar, Beat: IntVar](
-        self, prefix: Tensor[[Clip, Beat]]
-    ) -> Tensor[[Clip, 128]]:
-        logits = self.model(prefix[:, -self.context :])[:, -1]
-        return logits.masked_fill(~PLAYABLE, -torch.inf).softmax(dim=-1)
+        self, prefix: Array[[Clip, Beat]]
+    ) -> Array[[Clip, 128]]:
+        return self._window_probabilities(*self._window(prefix))
+
+    def _window_probabilities[Clip: IntVar, Beat: IntVar](
+        self, window: Array[[Clip, Beat]], length: int
+    ) -> Array[[Clip, 128]]:
+        # Real tokens still start at position zero. The causal GPT and GRU
+        # cannot see BOS right-padding, so the last valid logit is unchanged.
+        logits = lax.dynamic_index_in_dim(
+            self.model(window), jnp.asarray(length - 1), axis=1, keepdims=False
+        )
+        return nn.softmax(jnp.where(PLAYABLE, logits, -jnp.inf), axis=-1)
+
+    def _advance[Clip: IntVar, Beat: IntVar](
+        self, window: Array[[Clip, Beat]], length: int, pitch: Array[[Clip, 1]]
+    ) -> tuple[Array[[Clip, Beat]], int]:
+        if length == self.context:
+            # At capacity, slide the window and reset the model's positions
+            # exactly as with a fresh crop of the committed prefix.
+            return jnp.concatenate((window[:, 1:], pitch), axis=1), length
+        return lax.dynamic_update_slice_in_dim(
+            window, pitch, jnp.asarray(length), axis=1
+        ), length + 1
 
     @staticmethod
     def draw[Row: IntVar, Choice: IntVar](
-        weights: Tensor[[Row, Choice]], rng: torch.Generator
-    ) -> Tensor[[Row, 1]]:
-        return torch.multinomial(weights, 1, generator=rng)
+        weights: Array[[Row, Choice]], key: Array[[]]
+    ) -> Array[[Row, 1]]:
+        notes, valid = _draw(weights, key)
+        # Categorical would otherwise return an index even for all -inf logits.
+        if not bool(valid):
+            raise ValueError(
+                "Cannot draw from invalid or empty pitch/candidate weights"
+            )
+        return notes
 
-    def initial(self, chart: list[list[Chord]], clips: int, seed: int) -> Tensor:
-        rng = torch.Generator().manual_seed(seed)
-        bos = torch.full((clips, 1), BOS)
-        note = self.draw(
-            self.probabilities(bos) * self.harmony.weights(chart[0][0], 0), rng
-        )
-        return torch.cat((bos, note), dim=1)
+    def initial(
+        self,
+        chart: list[list[Chord]],
+        clips: int,
+        seed: int,
+        *,
+        rule: NoteRule | None = None,
+    ) -> Array:
+        bos = jnp.full((clips, 1), BOS, dtype=jnp.int32)
+        chord = chart[0][0]
+        weights = self.probabilities(bos) * self.harmony.weights(chord, 0)
+        if rule is not None:
+            weights = weights * rule(bos[:, 0], chord, 0)
+        return jnp.concatenate((bos, self.draw(weights, random.key(seed))), axis=1)
 
     def skeleton(
         self,
-        initial: Tensor,
+        initial: Array,
         chart: list[list[Chord]],
         seed: int,
         *,
         register_strength: float = 0.5,
-    ) -> Tensor:
-        rng = torch.Generator().manual_seed(seed)
+    ) -> Array:
+        rng = KeyStream(seed)
         downbeats = [initial[:, -1:]]
         for bar in chart[1:]:
             previous = downbeats[-1][:, 0]
             scores = self.harmony.prior(previous) * self.harmony.weights(bar[0], 0)
-            scores = scores * self.harmony.register_pitch.by_register(previous).pow(
-                register_strength
-            )
-            downbeats.append(self.draw(scores, rng))
-        return torch.cat(downbeats, dim=1)
+            scores = scores * self.register_weights(previous, register_strength)
+            downbeats.append(self.draw(scores, rng.next()))
+        return jnp.concatenate(downbeats, axis=1)
 
-    def register_weights(self, previous_downbeat: Tensor, strength: float) -> Tensor:
-        return self.harmony.register_pitch.by_register(previous_downbeat).pow(strength)
+    def register_weights(self, previous_downbeat: Array, strength: float) -> Array:
+        return self.harmony.register_pitch.by_register(previous_downbeat) ** strength
 
     def sequential(
         self,
-        initial: Tensor,
+        initial: Array,
         chart: list[list[Chord]],
         by_beat: bool | None,
         seed: int,
         *,
         register_strength: float = 0.5,
-    ) -> Tensor:
-        rng = torch.Generator().manual_seed(seed)
-        prefix = initial
+    ) -> Array:
+        rng = KeyStream(seed)
+        window, length = self._window(initial)
+        notes = [initial[:, -1:]]
         harmony = [chord for bar in chart[:-1] for chord in bar] + [chart[-1][0]]
         for t, chord in enumerate(harmony[1:], 1):
             weights = (
@@ -144,25 +211,28 @@ class Sampler:
             )
             if t % 4 == 0 and register_strength:
                 weights = weights * self.register_weights(
-                    prefix[:, -4], register_strength
+                    notes[-4][:, 0], register_strength
                 )
-            pitch = self.draw(self.probabilities(prefix) * weights, rng)
-            prefix = torch.cat((prefix, pitch), dim=1)
-        return prefix[:, 1:]
+            pitch = self.draw(
+                self._window_probabilities(window, length) * weights, rng.next()
+            )
+            notes.append(pitch)
+            window, length = self._advance(window, length, pitch)
+        return jnp.concatenate((initial[:, 1:-1], *notes), axis=1)
 
     def bridges(
         self,
-        initial: Tensor,
+        initial: Array,
         chart: list[list[Chord]],
         *,
         seed: int,
-        targets: Tensor | None,
+        targets: Array | None,
         harmonic_fills: bool,
         register_strength: float = 0.5,
         backward_meter: bool = False,
         rule: NoteRule | None = None,
         practice_plan: Sequence[PracticeBar] | None = None,
-    ) -> tuple[Tensor, float]:
+    ) -> tuple[Array, float]:
         if (rule is not None or practice_plan is not None) and (
             targets is not None or backward_meter
         ):
@@ -175,16 +245,26 @@ class Sampler:
             raise ValueError(
                 "Supply one rule or a practice plan covering every bar and the final downbeat"
             )
-        rng = torch.Generator().manual_seed(seed)
-        prefix = initial
+        rng = KeyStream(seed)
+        window, length = self._window(initial)
+        downbeat = initial[:, -1:]
+        notes = [initial[:, 1:]]
         clips = len(initial)
+        if targets is not None and targets.shape != (clips, len(chart)):
+            raise ValueError("Expected one target per clip and downbeat")
         k = self.candidates
         effective_sizes = []
         for bar, (current, upcoming) in enumerate(zip(chart, chart[1:])):
             current_practice = practice_plan[bar]
             upcoming_rule = practice_plan[bar + 1].rule
-            # All candidates share the committed history and its last downbeat.
-            trials = prefix[:, -self.context :].repeat_interleave(k, dim=0)
+            # At the first fill beat, compute the shared distribution only once
+            # per clip; the candidates still draw independently from it.
+            probabilities = jnp.repeat(
+                self._window_probabilities(window, length), k, axis=0
+            )
+            trials, trial_length = jnp.repeat(window, k, axis=0), length
+            previous = jnp.repeat(downbeat, k, axis=0)
+            fills = []
             for beat in (1, 2, 3):
                 original_beat = 4 - beat if backward_meter else beat
                 use_weights = harmonic_fills and (
@@ -195,43 +275,55 @@ class Sampler:
                     if use_weights
                     else 1
                 )
-                proposal = self.probabilities(trials) * weights
+                proposal = probabilities * weights
                 if current_practice.rule is not None:
                     proposal = proposal * current_practice.rule(
-                        trials[:, -1], current[beat], original_beat
+                        previous[:, 0], current[beat], original_beat
                     )
-                next_note = self.draw(proposal, rng)
-                trials = torch.cat((trials, next_note), dim=1)
-            landing = self.probabilities(trials)
+                previous = self.draw(proposal, rng.next())
+                fills.append(previous)
+                trials, trial_length = self._advance(trials, trial_length, previous)
+                probabilities = self._window_probabilities(trials, trial_length)
+            landing = probabilities
             if upcoming_rule is not None:
                 # The next bar owns its downbeat, including at exercise switches.
                 # Preserve legal probability mass rather than renormalizing it.
-                landing = landing * upcoming_rule(trials[:, -1], upcoming[0], 0)
-            if targets is None:
+                landing = landing * upcoming_rule(previous[:, 0], upcoming[0], 0)
+            target = (
+                None
+                if targets is None
+                else lax.dynamic_slice_in_dim(targets, jnp.asarray(bar + 1), 1, axis=1)
+            )
+            if target is None:
                 weights = self.harmony.weights(upcoming[0], 0)
                 landing_weights = weights * self.register_weights(
-                    prefix[:, -1], register_strength
+                    downbeat[:, 0], register_strength
                 )
                 mass = landing_mass(landing.reshape(clips, k, 128), landing_weights)
             else:
                 landing_weights = None
-                wanted = targets[:, bar + 1 : bar + 2].repeat_interleave(k, dim=0)
-                mass = landing.gather(-1, wanted).reshape(clips, k)
+                wanted = jnp.repeat(target, k, axis=0)
+                mass = jnp.take_along_axis(landing, wanted, axis=-1).reshape(clips, k)
             effective_sizes.append(
-                (mass.sum(dim=1).square() / mass.square().sum(dim=1)).mean().item()
+                (mass.sum(axis=1) ** 2 / (mass**2).sum(axis=1)).mean()
             )
-            selected = self.draw(mass, rng)[:, 0] + torch.arange(clips) * k
-            if landing_weights is None:
-                assert targets is not None
-                last = targets[:, bar + 1 : bar + 2]
+            selected = self.draw(mass, rng.next())[:, 0] + jnp.arange(clips) * k
+            if target is not None:
+                downbeat = target
             else:
-                last = self.draw(landing[selected] * landing_weights, rng)
-            prefix = torch.cat((prefix, trials[selected, -3:], last), dim=1)
+                assert landing_weights is not None
+                downbeat = self.draw(landing[selected] * landing_weights, rng.next())
+            notes.extend(pitch[selected] for pitch in fills)
+            notes.append(downbeat)
+            window, length = self._advance(trials[selected], trial_length, downbeat)
         # Keep the final landing. Metrics can slice it off; an audition shouldn't.
-        return prefix[:, 1:], sum(effective_sizes) / len(effective_sizes)
+        return (
+            jnp.concatenate(notes, axis=1),
+            sum(jnp.stack(effective_sizes).tolist()) / len(effective_sizes),
+        )
 
 
-def metrics(clips: Tensor, chart: list[list[Chord]]) -> dict:
+def metrics(clips: Array, chart: list[list[Chord]]) -> dict:
     totals: defaultdict[str, int] = defaultdict(int)
     for row in clips.tolist():
         for bar, chords in enumerate(chart[:-1]):
@@ -277,7 +369,6 @@ def chart_excerpt(bars: list[list[Beat]], start: int) -> list[list[Chord]]:
     return chart
 
 
-@torch.inference_mode()
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scores", type=Path)
@@ -293,7 +384,6 @@ def main() -> None:
     parser.add_argument("--clips", type=int, default=8)
     parser.add_argument("--seed", type=int, default=617)
     args = parser.parse_args()
-    torch.set_num_threads(2)
     info = json.loads((args.checkpoint / "metrics.json").read_text())
     scores = full_bars(args.scores)
     held_out = set(info["held_out_groups"])
@@ -304,10 +394,7 @@ def main() -> None:
     if start_index < 0:
         parser.error("--start must be at least 1")
     chart = chart_excerpt(scores[args.tune], start_index)
-    model = make_model("gpt", info["context"])
-    model.load_state_dict(
-        torch.load(args.checkpoint / "gpt.pt", map_location="cpu", weights_only=True)
-    )
+    model = load_model(args.checkpoint, "gpt", info["context"])
     sampler = Sampler(model, info["context"], harmony, args.candidates)
     initial = sampler.initial(chart, args.clips, args.seed)
     skeleton = sampler.skeleton(initial, chart, args.seed + 1)
@@ -349,10 +436,11 @@ def main() -> None:
                 targets=None if mode == "soft" else skeleton,
                 harmonic_fills=mode != "pure",
             )
+        jax.block_until_ready(clips)
         elapsed = perf_counter() - start
         assert clips.shape == (args.clips, 129) and bool(PLAYABLE[clips].all())
         if mode in {"pure", "guided"}:
-            torch.testing.assert_close(clips[:, ::4], skeleton)
+            assert bool(jnp.array_equal(clips[:, ::4], skeleton))
         collections.append(dict(label=name, clips=clips.tolist()))
         row = dict(
             label=name,
