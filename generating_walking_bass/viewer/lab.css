@@ -1,31 +1,23 @@
 :root {
-  color-scheme: light dark;
-  --paper: #faf7ed;
-  --ink: #252b22;
-  --muted: #524f43;
-  --panel: #f0ecdc;
-  --line: #cfc8b5;
-  --accent: #285339;
-  --on-accent: #fffdf7;
-  --tone: #f3dfae;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --paper: #1d231d;
-    --ink: #f6f0e1;
-    --muted: #d4cdbb;
-    --panel: #272f26;
-    --line: #626752;
-    --accent: #aeddaf;
-    --on-accent: #1d231d;
-    --tone: #444226;
-  }
+  /* Keep the dark notation on light paper, regardless of system theme. */
+  color-scheme: only light;
+  --paper: #f7f6f3;
+  --score-paper: #fcfbf8;
+  --ink: #171717;
+  --muted: #525252;
+  --panel: #f0efeb;
+  --line: #d4d2cb;
+  --control-line: #6f6e69;
+  --accent: #171717;
+  --on-accent: #fcfbf8;
+  --tone: #eae8e2;
+  accent-color: var(--accent);
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--paper); color: var(--ink); font: 1rem/1.65 system-ui, sans-serif; }
 a { color: var(--accent); text-underline-offset: .24em; }
 a:hover { text-decoration-thickness: .14em; }
-a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible { outline: .16rem solid var(--accent); outline-offset: .2rem; }
+:focus-visible { outline: .16rem solid var(--accent); outline-offset: .2rem; }
 .skip { position: absolute; left: -100vw; }
 .skip:focus { z-index: 2; top: .75rem; left: .75rem; background: var(--paper); padding: .5rem; }
 .top { border-bottom: 1px solid var(--line); }
@@ -76,8 +68,14 @@ code { font-size: .92em; }
 .player .controls select { max-width: min(23rem, 80vw); }
 .player select, .player button, .player input { font: inherit; }
 .player select, .player button { padding: .3rem .45rem; }
+.player select:enabled, .player input[type="number"]:enabled, .player button:enabled:not(#play) {
+  background: var(--paper);
+  color: var(--ink);
+  border: 1px solid var(--control-line);
+  border-radius: .3rem;
+}
 .player button:not(:disabled) { cursor: pointer; }
-.player .score { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: .4rem; min-height: 7rem; }
+.player .score { overflow-x: auto; background: var(--score-paper); border: 1px solid var(--line); border-radius: .4rem; min-height: 7rem; }
 .player .score svg { display: block; }
 #pitches { overflow-wrap: anywhere; font: .9rem/1.5 monospace; }
 #status, #practice-guide { color: var(--muted); }
