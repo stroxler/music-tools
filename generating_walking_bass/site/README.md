@@ -47,3 +47,5 @@ python site/build.py --run "$RUN" --demo-data "$DEMO_DATA"
 ```
 
 The snapshots include generated MIDI pitches, the audition chord chart, and the loss curves. They do not include the FiloBass archive, performance audio, or model checkpoints. Source links assume the project is merged at `stroxler/music-tools` → `main` → `generating_walking_bass/`.
+
+For GitHub Pages, see [Publishing Music Tools](../../pages/README.md). The release uses the committed snapshot, not your working files.
