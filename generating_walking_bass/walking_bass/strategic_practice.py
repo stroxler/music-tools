@@ -7,11 +7,10 @@ import json
 from pathlib import Path
 from time import perf_counter
 
-import torch
-from torch import Tensor
+from jax import Array
 
 from .backward_audition import sounding_chart
-from .models import BOS, make_model
+from .checkpoint import load_model
 from .practice import (
     CRUNCHY,
     strategic_plan,
@@ -33,7 +32,7 @@ from .steer import (
 
 
 def approach_rates(
-    clips: Tensor, chart: list[list[Chord]], bar_indices: list[int]
+    clips: Array, chart: list[list[Chord]], bar_indices: list[int]
 ) -> dict:
     n = len(bar_indices) * clips.shape[0]
     outside = by_step = by_semitone = 0
@@ -53,35 +52,21 @@ def approach_rates(
     )
 
 
-@torch.inference_mode()
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scores", type=Path)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
-    torch.set_num_threads(2)
     info = json.loads((args.checkpoint / "metrics.json").read_text())
     scores = full_bars(args.scores)
     harmony = Harmony(
         [bars for tune, bars in scores.items() if tune not in info["held_out_groups"]]
     )
     chart = chart_excerpt(scores["Autumn-Leaves"], AUTUMN_LEAVES_CHORUS_START)
-    model = make_model("gpt", info["context"])
-    model.load_state_dict(
-        torch.load(args.checkpoint / "gpt.pt", weights_only=True, map_location="cpu")
-    )
+    model = load_model(args.checkpoint, "gpt", info["context"])
     sampler = Sampler(model, info["context"], harmony, 96)
-    bos = torch.full((8, 1), BOS)
-    opening = chart[0][0]
-    weights = (
-        sampler.probabilities(bos)
-        * harmony.weights(opening, 0)
-        * triad_only(bos[:, 0], opening, 0)
-    )
-    initial = torch.cat(
-        (bos, sampler.draw(weights, torch.Generator().manual_seed(617))), dim=1
-    )
+    initial = sampler.initial(chart, 8, 617, rule=triad_only)
     weighted = PracticeBar(triad_with_approach)
     bars = len(chart) - 1
     experiments = [
@@ -111,6 +96,7 @@ def main() -> None:
             harmonic_fills=True,
             practice_plan=plan,
         )
+        clips.block_until_ready()
         elapsed = perf_counter() - start
         validate_clips(clips, chart, plan=plan)
         collections.append(dict(label=label, clips=clips.tolist(), practice=names))

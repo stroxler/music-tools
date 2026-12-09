@@ -39,12 +39,17 @@ def main() -> None:
     args = parser.parse_args()
     run = json.loads(args.metrics.read_text())
     text = "".join(panel(row) for row in run["models"])
+    backend = (
+        f'JAX {run["jax"]} on {run["backend"].upper()}'
+        if "jax" in run
+        else f'Torch on {run["threads"]} CPU threads'
+    )
     args.output.write_text(f"""<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Training curves</title>
 <style>:root{{color-scheme:light dark}}body{{font:16px system-ui;margin:2rem}}main{{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:2rem}}svg{{width:100%;max-height:220px}}svg text{{font:11px system-ui;fill:currentColor}}</style>
 <h1>FiloBass training curves</h1><p>Solid: mean training loss in each checkpoint interval. Dashed: held-out loss. The horizontal axis is optimizer updates. Loss is in nats.</p>
 <p>Diffusion's validation task is masked-note recovery, not next-pitch prediction. Do not compare its y-axis to the autoregressive objectives, or compare training and held-out diffusion losses as if they had the same masking process.</p>
-<p>{run["context"]} beats per crop · {run["threads"]} CPU threads · seed {run["seed"]}.</p><main>{text}</main></html>""")
+<p>{run["context"]} beats per crop · {escape(backend)} · seed {run["seed"]}.</p><main>{text}</main></html>""")
 
 
 if __name__ == "__main__":

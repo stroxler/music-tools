@@ -4,8 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-import torch
-from torch import Tensor
+from jax import Array, numpy as jnp, random
 
 if TYPE_CHECKING:
     from shape_extensions import IntVar
@@ -16,16 +15,16 @@ FOURTH = 5  # Semitones in a perfect fourth.
 
 
 def transpose_batch[Batch: IntVar, Beat: IntVar](
-    pitches: Tensor[[Batch, Beat]],
-    rng: torch.Generator,
-) -> tuple[Tensor[[Batch, Beat]], Tensor[[Batch, 1]]]:
+    pitches: Array[[Batch, Beat]], key: Array[[]],
+) -> tuple[Array[[Batch, Beat]], Array[[Batch, 1]]]:
     """Choose one shift uniformly per crop, among legal shifts and no change."""
-    shifts = torch.arange(-FOURTH, FOURTH + 1)
-    lowest = pitches.amin(dim=1, keepdim=True)
-    highest = pitches.amax(dim=1, keepdim=True)
+    shifts = jnp.arange(-FOURTH, FOURTH + 1)
+    lowest = pitches.min(axis=1, keepdims=True)
+    highest = pitches.max(axis=1, keepdims=True)
     legal = (lowest + shifts >= LOW_E) & (highest + shifts <= HIGH_D)
     # Keep every real crop eligible unchanged, even if it extends beyond the
     # augmentation range. Only synthetic copies must respect it.
     eligible = legal | (shifts == 0)
-    choice = torch.multinomial(eligible.float(), 1, generator=rng) - FOURTH
+    logits = jnp.where(eligible, 0.0, -jnp.inf)
+    choice = (random.categorical(key, logits, axis=-1) - FOURTH)[:, None]
     return pitches + choice, choice

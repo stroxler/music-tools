@@ -8,17 +8,20 @@ from pathlib import Path
 from time import perf_counter
 from typing import TYPE_CHECKING
 
-import torch
-from torch import Tensor, nn
+import jax
+from jax import Array, lax, random
+from jax import numpy as jnp
 
 from .backward_audition import sounding_chart, style_counts
+from .checkpoint import load_model
 from .diffusion import sample_pitches
 from .diffusion_bridges import denoise_core, masked_logits, pitch_weights
-from .models import MASK, make_model
+from .models import MASK, PitchModel
+from .sampling import KeyStream
 from .steer import (
     AUTUMN_LEAVES_CHORUS_START,
-    Harmony,
     PLAYABLE,
+    Harmony,
     Sampler,
     accompaniment,
     chart_excerpt,
@@ -29,23 +32,26 @@ from .steer import (
 
 if TYPE_CHECKING:
     from shape_extensions import IntVar
+
     from .register_pitch import RegisterPitch
 
 BODY = 128
 LENGTH = BODY + 1
 
 
-def powers_of_two(length: int) -> list[Tensor]:
-    beat = torch.arange(length)
+def powers_of_two(length: int) -> list[Array]:
+    beat = jnp.arange(length)
     return [beat % 16 == 0, beat % 16 == 8, beat % 8 == 4, beat % 4 == 2, beat % 2 == 1]
 
 
-def bar_order(length: int, groups: tuple[tuple[int, ...], ...]) -> list[Tensor]:
-    beat = torch.arange(length) % 4
-    return [torch.isin(beat, torch.tensor(group)) for group in groups]
+def bar_order(length: int, groups: tuple[tuple[int, ...], ...]) -> list[Array]:
+    beat = jnp.arange(length) % 4
+    return [jnp.isin(beat, jnp.asarray(group)) for group in groups]
 
 
-def window_logits(model: nn.Module, notes: Tensor) -> Tensor:
+def window_logits[Clip: IntVar, Beat: IntVar](
+    model: PitchModel, notes: Array[[Clip, Beat]]
+) -> Array[[Clip, Beat, 128]]:
     """One common snapshot: notes revealed in parallel cannot see each other's draws."""
     batch, length = notes.shape
     # Reuse a 32-note context, retaining only the middle/core of each window.
@@ -53,98 +59,100 @@ def window_logits(model: nn.Module, notes: Tensor) -> Tensor:
         (start, min(16, length - start), max(0, min(start - 8, length - 32)))
         for start in range(0, length, 16)
     ]
-    inputs = torch.stack([notes[:, left : left + 32] for _, _, left in spans])
+    inputs = jnp.stack([notes[:, left : left + 32] for _, _, left in spans])
     logits = model(inputs.reshape(-1, inputs.shape[-1])).reshape(
         len(spans), batch, inputs.shape[-1], 128
     )
-    return torch.cat(
+    return jnp.concatenate(
         [
             logits[i, :, start - left : start - left + size]
             for i, (start, size, left) in enumerate(spans)
         ],
-        dim=1,
+        axis=1,
     )
 
 
 def register_bias[Clip: IntVar, Beat: IntVar](
-    notes: Tensor[[Clip, Beat]],
+    notes: Array[[Clip, Beat]],
     prior: RegisterPitch,
-) -> Tensor[[Clip, Beat, 128]]:
+) -> Array[[Clip, Beat, 128]]:
     # Coarse rounds may not know the adjacent downbeat yet. Use the nearest
     # known downbeat on the left, otherwise the unconditional pitch histogram.
-    beat = torch.arange(notes.shape[1])
+    beat = jnp.arange(notes.shape[1])
     known = (beat % 4 == 0) & (notes != MASK)
-    last = torch.where(known, beat, -1).cummax(dim=1).values
-    previous = torch.cat((torch.full_like(last[:, :1], -1), last[:, :-1]), dim=1)
-    pitches = notes.gather(1, previous.clamp_min(0)).clamp_max(127)
+    last = lax.cummax(jnp.where(known, beat, -1), axis=1)
+    previous = jnp.concatenate((jnp.full_like(last[:, :1], -1), last[:, :-1]), axis=1)
+    pitches = jnp.minimum(
+        jnp.take_along_axis(notes, jnp.maximum(previous, 0), axis=1), 127
+    )
     conditional = prior.by_register(pitches.flatten()).reshape(
         notes.shape[0], notes.shape[1], 128
     )
     marginal = prior.marginal / prior.marginal.sum()
-    distribution = torch.where((previous >= 0).unsqueeze(-1), conditional, marginal)
-    return torch.where((beat % 4 == 0)[None, :, None], distribution.sqrt(), 1.0)
+    distribution = jnp.where((previous >= 0)[..., None], conditional, marginal)
+    return jnp.where((beat % 4 == 0)[None, :, None], jnp.sqrt(distribution), 1.0)
 
 
-@torch.no_grad()
-def reveal(
-    model: nn.Module,
-    notes: Tensor,
-    weights: Tensor,
-    schedule: list[Tensor],
-    rng: torch.Generator,
+def reveal[E: IntVar, T: IntVar](
+    model: PitchModel,
+    notes: Array[[E, T]],
+    weights: Array[[T, 128]],
+    schedule: list[Array],
+    rng: KeyStream,
     *,
     register: RegisterPitch | None = None,
-) -> Tensor:
+) -> Array[[E, T]]:
     for positions in schedule:
         pending = (notes == MASK) & positions
         if not bool(pending.any()):
             continue
         logits = masked_logits(window_logits(model, notes), weights)
         if register is not None:
-            logits = logits + register_bias(notes, register).log()
-        drawn = sample_pitches(logits, rng)
-        notes = torch.where(pending, drawn, notes)
+            logits = logits + jnp.log(register_bias(notes, register))
+        drawn = sample_pitches(logits, rng.next())
+        notes = jnp.where(pending, drawn, notes)
     return notes
 
 
 def refine_two_bars(
-    model: nn.Module, notes: Tensor, weights: Tensor, rng: torch.Generator
-) -> Tensor:
+    model: PitchModel, notes: Array, weights: Array, rng: KeyStream
+) -> Array:
     """One blocked-remasking sweep, conditioning each block on the rest of the line."""
-    positions = torch.arange(notes.shape[-1])
+    positions = jnp.arange(notes.shape[-1])
+    hierarchy = powers_of_two(notes.shape[-1])
     for start in range(0, notes.shape[-1] - 1, 8):
-        block = (start <= positions) & (positions < start + 8)
+        end = min(start + 8, notes.shape[-1] - 1)
+        block = (start <= positions) & (positions < end)
         notes = reveal(
             model,
-            notes.masked_fill(block, MASK),
+            jnp.where(block, MASK, notes),
             weights,
-            [block & stage for stage in powers_of_two(notes.shape[-1])],
+            [block & stage for stage in hierarchy],
             rng,
         )
     return notes  # Keep the original next-chorus downbeat.
 
 
-def random_noodle(model: nn.Module, batch: int, seed: int) -> Tensor:
+def random_noodle(model: PitchModel, batch: int, seed: int) -> Array:
     """The original random-reveal baseline, with a range mask added."""
-    rng = torch.Generator().manual_seed(seed)
-    weights = PLAYABLE.float().expand(32, -1)
-    writable = torch.ones(32, dtype=torch.bool)
-    notes = denoise_core(model, torch.full((batch, 32), MASK), weights, writable, rng)
-    while notes.shape[1] < LENGTH:
-        window = torch.cat((notes[:, -16:], torch.full((batch, 16), MASK)), dim=1)
-        notes = torch.cat(
-            (notes, denoise_core(model, window, weights, writable, rng)[:, 16:]), dim=1
-        )
-    return notes[:, :LENGTH]
+    rng = KeyStream(seed)
+    weights = jnp.broadcast_to(PLAYABLE.astype(jnp.float32), (32, 128))
+    writable = jnp.ones(32, dtype=jnp.bool_)
+    empty = jnp.full((batch, 32), MASK, dtype=jnp.int32)
+    notes: list[Array] = [denoise_core(model, empty, weights, writable, rng)]
+    for _ in range(32, LENGTH, 16):
+        window = jnp.concatenate((notes[-1][:, -16:], empty[:, :16]), axis=1)
+        notes.append(denoise_core(model, window, weights, writable, rng)[:, 16:])
+    return jnp.concatenate(notes, axis=1)[:, :LENGTH]
 
 
-def motion(clips: Tensor) -> dict:
-    intervals = clips.diff(dim=-1).abs()
-    interior = intervals[:, torch.arange(BODY) % 4 != 3]
+def motion(clips: Array) -> dict:
+    intervals = jnp.abs(jnp.diff(clips, axis=-1))
+    interior = intervals[:, jnp.arange(BODY) % 4 != 3]
     approach = intervals[:, 3::4]
 
-    def fraction(x: Tensor) -> float:
-        return round(x.float().mean().item() * 100, 1)
+    def fraction(x: Array) -> float:
+        return round(float(x.astype(jnp.float32).mean()) * 100, 1)
 
     return dict(
         repeats_pct=fraction(intervals == 0),
@@ -155,7 +163,6 @@ def motion(clips: Tensor) -> dict:
     )
 
 
-@torch.inference_mode()
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scores", type=Path)
@@ -163,7 +170,6 @@ def main() -> None:
     parser.add_argument("output", type=Path)
     parser.add_argument("--seed", type=int, default=619)
     args = parser.parse_args()
-    torch.set_num_threads(2)
     manifest = json.loads((args.checkpoint / "metrics.json").read_text())
     scores = full_bars(args.scores)
     harmony = Harmony(
@@ -175,20 +181,11 @@ def main() -> None:
     )
     chart = chart_excerpt(scores["Autumn-Leaves"], AUTUMN_LEAVES_CHORUS_START)
     grid = sounding_chart(chart)
-    gpt = make_model("gpt", 32)
-    gpt.load_state_dict(
-        torch.load(args.checkpoint / "gpt.pt", map_location="cpu", weights_only=True)
-    )
+    gpt = load_model(args.checkpoint, "gpt", 32)
     planner = Sampler(gpt, 32, harmony, 96)
     skeleton = planner.skeleton(planner.initial(chart, 8, 617), chart, 618)
-    model = make_model("diffusion", 32)
-    model.load_state_dict(
-        torch.load(
-            args.checkpoint / "diffusion.pt", map_location="cpu", weights_only=True
-        )
-    )
-    model.eval()
-    empty = torch.full((8, LENGTH), MASK)
+    model = load_model(args.checkpoint, "diffusion", 32)
+    empty = jnp.full((8, LENGTH), MASK, dtype=jnp.int32)
     range_weights = pitch_weights(harmony, grid, guided=False)
     harmonic = pitch_weights(harmony, grid, guided=True)
     hierarchy = powers_of_two(LENGTH)
@@ -197,14 +194,16 @@ def main() -> None:
     report: list[dict] = []
     collections = []
 
-    def save(label: str, clips: Tensor, with_chart: bool, started: float) -> None:
+    def save(label: str, clips: Array, with_chart: bool, started: float) -> None:
+        jax.block_until_ready(clips)
+        elapsed = perf_counter() - started
         assert clips.shape == empty.shape and bool(PLAYABLE[clips].all())
         collections.append(
             dict(label=label, clips=clips.tolist(), with_chart=with_chart)
         )
         row = dict(
             label=label,
-            elapsed_seconds=round(perf_counter() - started, 3),
+            elapsed_seconds=round(elapsed, 3),
             **motion(clips),
         )
         if with_chart:
@@ -215,9 +214,7 @@ def main() -> None:
     start = perf_counter()
     save("Noodle · original random reveal", random_noodle(model, 8, seed), False, start)
     start = perf_counter()
-    buckets = (
-        5 * torch.rand(empty.shape, generator=torch.Generator().manual_seed(seed + 10))
-    ).long()
+    buckets = (5 * random.uniform(random.key(seed + 10), empty.shape)).astype(jnp.int32)
     random_schedule = [buckets == i for i in range(5)]
     save(
         "Noodle · random reveal (same windows)",
@@ -226,22 +223,18 @@ def main() -> None:
             empty,
             range_weights,
             random_schedule,
-            torch.Generator().manual_seed(seed),
+            KeyStream(seed),
         ),
         False,
         start,
     )
     start = perf_counter()
-    powers = reveal(
-        model, empty, range_weights, hierarchy, torch.Generator().manual_seed(seed)
-    )
+    powers = reveal(model, empty, range_weights, hierarchy, KeyStream(seed))
     save("Noodle · powers of two", powers, False, start)
     start = perf_counter()
     save(
         "Noodle · powers of two + 2-bar refinement",
-        refine_two_bars(
-            model, powers, range_weights, torch.Generator().manual_seed(seed + 1)
-        ),
+        refine_two_bars(model, powers, range_weights, KeyStream(seed + 1)),
         False,
         start,
     )
@@ -254,16 +247,11 @@ def main() -> None:
         ("3 → 2 → 4", ((2,), (1,), (3,))),
     ]:
         start = perf_counter()
-        pinned = torch.full_like(empty, MASK)
-        pinned[:, ::4] = powers[:, ::4]
+        pinned = jnp.full_like(empty, MASK).at[:, ::4].set(powers[:, ::4])
         notes = reveal(
-            model,
-            pinned,
-            range_weights,
-            bar_order(LENGTH, groups),
-            torch.Generator().manual_seed(seed),
+            model, pinned, range_weights, bar_order(LENGTH, groups), KeyStream(seed)
         )
-        torch.testing.assert_close(notes[:, ::4], powers[:, ::4])
+        assert bool(jnp.array_equal(notes[:, ::4], powers[:, ::4]))
         save("Noodle · " + label, notes, False, start)
     for label, schedule in [
         ("Harmony · downbeats first", hierarchy[:3] + center_out),
@@ -277,19 +265,16 @@ def main() -> None:
                 empty,
                 harmonic,
                 schedule,
-                torch.Generator().manual_seed(seed),
+                KeyStream(seed),
                 register=harmony.register_pitch,
             ),
             True,
             start,
         )
     start = perf_counter()
-    pinned = torch.full_like(empty, MASK)
-    pinned[:, ::4] = skeleton
-    filled = reveal(
-        model, pinned, harmonic, center_out, torch.Generator().manual_seed(seed)
-    )
-    torch.testing.assert_close(filled[:, ::4], skeleton)
+    pinned = jnp.full_like(empty, MASK).at[:, ::4].set(skeleton)
+    filled = reveal(model, pinned, harmonic, center_out, KeyStream(seed))
+    assert bool(jnp.array_equal(filled[:, ::4], skeleton))
     save("Harmony · fixed Markov skeleton, beat 3 first", filled, True, start)
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "report.json").write_text(json.dumps(report, indent=2) + "\n")

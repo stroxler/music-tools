@@ -22,4 +22,4 @@ The [runtime shapes prototype](https://github.com/stroxler/pyrefly-shape-library
 
 ## Two array libraries
 
-The Torch pipeline uses native shape annotations. `jax_kernels.py` spells the same axes with runtime jaxtyping declarations and provides runnable companion kernels. The parity tests share actual counts and MLP parameter values, including the transpose between Torch and JAX weight conventions. Where operator-level stubs are gradual, the tests are the evidence—not a zero-error claim about the entire JAX operator graph.
+The main pipeline uses `jax.Array[[...]]` and native `jax-pyrefly-stubs`. The model, statistics, and decoder kernels carry shapes without jaxtyping. The optimizer and compiled training transforms operate on parameter pytrees; use execution and checkpoint tests as well as static checks there. The original [Torch reference](../with_torch/README.md) shows the same shape contracts with `Tensor[[...]]`.

@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Final
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Final, Protocol
 
-import torch
-from torch import Tensor, nn
-from torch.nn import functional as F
+from jax import Array, lax, nn, numpy as jnp, random
+from jax.tree_util import register_dataclass
 
 if TYPE_CHECKING:
-    from shape_extensions import IntVar
+    from shape_extensions import Int, IntVar
 
 PITCHES: Final = 128
 BOS: Final = 128
@@ -17,124 +17,225 @@ MASK: Final = 129
 INPUT_VOCAB: Final = 130
 
 
+class PitchModel(Protocol):
+    def __call__[Batch: IntVar, Beat: IntVar](
+        self, notes: Array[[Batch, Beat]], /
+    ) -> Array[[Batch, Beat, 128]]: ...
+
+
 def previous_notes[Batch: IntVar, Beat: IntVar](
-    target: Tensor[[Batch, Beat]],
-) -> Tensor[[Batch, Beat]]:
+    target: Array[[Batch, Beat]],
+) -> Array[[Batch, Beat]]:
     # Pad first, then crop: logit t predicts the pitch at t, not t+1.
-    return F.pad(target, (1, 0), value=BOS)[:, :-1]
+    return jnp.pad(target, ((0, 0), (1, 0)), constant_values=BOS)[:, :-1]
 
 
 def note_losses[Batch: IntVar, Beat: IntVar](
-    logits: Tensor[[Batch, Beat, 128]],
-    target: Tensor[[Batch, Beat]],
-) -> Tensor[[Batch, Beat]]:
-    # Cross entropy expects the class axis BEFORE the sequence axis.
-    return F.cross_entropy(logits.transpose(1, 2), target, reduction="none")
+    logits: Array[[Batch, Beat, 128]],
+    target: Array[[Batch, Beat]],
+) -> Array[[Batch, Beat]]:
+    return -jnp.take_along_axis(nn.log_softmax(logits), target[:, :, None], axis=-1)[
+        :, :, 0
+    ]
 
 
-class HistoryMLP(nn.Module):
+@register_dataclass
+@dataclass(frozen=True)
+class Linear[In: IntVar, Out: IntVar]:
+    weight: Array[[In, Out]]
+    bias: Array[[Out]]
+
+    def __call__[Batch: IntVar, Beat: IntVar](
+        self, x: Array[[Batch, Beat, In]]
+    ) -> Array[[Batch, Beat, Out]]:
+        return x @ self.weight + self.bias
+
+
+def _linear[In: IntVar, Out: IntVar](
+    key: Array[[]], inputs: Int[In], outputs: Int[Out], *, init_width: int | None = None
+) -> Linear[In, Out]:
+    weight, bias = random.split(key)
+    bound = (inputs if init_width is None else init_width) ** -0.5
+    return Linear(
+        random.uniform(weight, (inputs, outputs), minval=-bound, maxval=bound),
+        random.uniform(bias, (outputs,), minval=-bound, maxval=bound),
+    )
+
+
+@register_dataclass
+@dataclass(frozen=True)
+class HistoryMLP:
     """A nonlinear n-gram model: embed, concatenate in order, predict."""
 
-    def __init__(self, context: int):
-        super().__init__()
-        self.context = context
-        self.embedding = nn.Embedding(INPUT_VOCAB, 12)
-        self.hidden = nn.Linear(context * 12, 64)
-        self.pitch_head = nn.Linear(64, PITCHES)
+    embedding: Array[[130, 12]]
+    hidden: Linear[int, 64]
+    pitch_head: Linear[64, 128]
+    context: int = field(metadata={"static": True})
 
-    def forward[Batch: IntVar, Beat: IntVar](
-        self,
-        notes: Tensor[[Batch, Beat]],
-    ) -> Tensor[[Batch, Beat, 128]]:
-        history = F.pad(notes, (self.context - 1, 0), value=BOS).unfold(
-            1, self.context, 1
-        )
-        embedded = self.embedding(history)  # [Batch, Beat, Context, Embed]
-        return self.pitch_head(F.gelu(self.hidden(embedded.flatten(2))))
+    def __call__[Batch: IntVar, Beat: IntVar](
+        self, notes: Array[[Batch, Beat]]
+    ) -> Array[[Batch, Beat, 128]]:
+        padded = jnp.pad(notes, ((0, 0), (self.context - 1, 0)), constant_values=BOS)
+        windows = jnp.arange(notes.shape[1])[:, None] + jnp.arange(self.context)
+        batch, beats = notes.shape
+        embedded = self.embedding[padded[:, windows]]
+        flat = embedded.reshape(batch, beats, self.context * 12)
+        return self.pitch_head(nn.gelu(self.hidden(flat), approximate=False))
 
 
-class NoteGRU(nn.Module):
+@register_dataclass
+@dataclass(frozen=True)
+class NoteGRU:
     """The recurrent state summarizes the prefix; no handcrafted inputs."""
 
-    def __init__(self):
-        super().__init__()
-        self.embedding = nn.Embedding(INPUT_VOCAB, 32)
-        self.recurrence = nn.GRU(32, 64, batch_first=True)
-        self.pitch_head = nn.Linear(64, PITCHES)
+    embedding: Array[[130, 32]]
+    input_gates: Linear[32, 192]
+    state_gates: Linear[64, 192]
+    pitch_head: Linear[64, 128]
 
-    def forward[Batch: IntVar, Beat: IntVar](
-        self,
-        notes: Tensor[[Batch, Beat]],
-    ) -> Tensor[[Batch, Beat, 128]]:
-        states, _last = self.recurrence(self.embedding(notes))  # [Batch, Beat, Hidden]
-        return self.pitch_head(states)
+    def __call__[Batch: IntVar, Beat: IntVar](
+        self, notes: Array[[Batch, Beat]]
+    ) -> Array[[Batch, Beat, 128]]:
+        preactivation = self.input_gates(self.embedding[notes])
+
+        def step(
+            state: Array[[Batch, 64]], x: Array[[Batch, 192]]
+        ) -> tuple[Array[[Batch, 64]], Array[[Batch, 64]]]:
+            xr, xz, xn = x[:, :64], x[:, 64:128], x[:, 128:]
+            h = state @ self.state_gates.weight + self.state_gates.bias
+            hr, hz, hn = h[:, :64], h[:, 64:128], h[:, 128:]
+            reset, update = nn.sigmoid(xr + hr), nn.sigmoid(xz + hz)
+            # PyTorch resets the hidden affine output, not the incoming state.
+            candidate = jnp.tanh(xn + reset * hn)
+            state = (1 - update) * candidate + update * state
+            return state, state
+
+        initial = jnp.zeros((notes.shape[0], 64), dtype=preactivation.dtype)
+        _, states = lax.scan(step, initial, preactivation.transpose(1, 0, 2))
+        return self.pitch_head(states.transpose(1, 0, 2))
 
 
 def split_heads[Batch: IntVar, Beat: IntVar](
-    x: Tensor[[Batch, Beat, 48]],
-) -> Tensor[[Batch, 3, Beat, 16]]:
-    return x.unflatten(-1, (3, 16)).transpose(1, 2)
+    x: Array[[Batch, Beat, 48]],
+) -> Array[[Batch, 3, Beat, 16]]:
+    return x.reshape(x.shape[0], x.shape[1], 3, 16).transpose(0, 2, 1, 3)
 
 
 def join_heads[Batch: IntVar, Head: IntVar, Beat: IntVar, Channel: IntVar](
-    x: Tensor[[Batch, Head, Beat, Channel]],
-) -> Tensor[[Batch, Beat, Head * Channel]]:
-    return x.transpose(1, 2).flatten(2)
+    x: Array[[Batch, Head, Beat, Channel]],
+) -> Array[[Batch, Beat, Head * Channel]]:
+    batch, heads, beats, channels = x.shape
+    return x.transpose(0, 2, 1, 3).reshape(batch, beats, heads * channels)
 
 
-class AttentionBlock(nn.Module):
+@register_dataclass
+@dataclass(frozen=True)
+class LayerNorm:
+    weight: Array[[48]]
+    bias: Array[[48]]
+
+    def __call__[Batch: IntVar, Beat: IntVar](
+        self, x: Array[[Batch, Beat, 48]]
+    ) -> Array[[Batch, Beat, 48]]:
+        centered = x - x.mean(axis=-1, keepdims=True)
+        variance = (centered * centered).mean(axis=-1, keepdims=True)
+        return centered * lax.rsqrt(variance + 1e-5) * self.weight + self.bias
+
+
+def _layer_norm() -> LayerNorm:
+    return LayerNorm(jnp.ones(48), jnp.zeros(48))
+
+
+@register_dataclass
+@dataclass(frozen=True)
+class AttentionBlock:
     """Pre-norm attention and feedforward residuals, in nanoGPT's style."""
 
-    def __init__(self, causal: bool):
-        super().__init__()
-        self.causal = causal
-        self.attn_norm = nn.LayerNorm(48)
-        self.qkv = nn.Linear(48, 3 * 48)
-        self.mix = nn.Linear(48, 48)
-        self.ff_norm = nn.LayerNorm(48)
-        self.expand = nn.Linear(48, 96)
-        self.contract = nn.Linear(96, 48)
+    attn_norm: LayerNorm
+    qkv: Linear[48, 144]
+    mix: Linear[48, 48]
+    ff_norm: LayerNorm
+    expand: Linear[48, 96]
+    contract: Linear[96, 48]
 
-    def forward[Batch: IntVar, Beat: IntVar](
-        self,
-        x: Tensor[[Batch, Beat, 48]],
-    ) -> Tensor[[Batch, Beat, 48]]:
-        q, k, v = self.qkv(self.attn_norm(x)).chunk(3, dim=-1)
-        q, k, v = split_heads(q), split_heads(k), split_heads(v)
-        attended = F.scaled_dot_product_attention(q, k, v, is_causal=self.causal)
-        x = x + self.mix(join_heads(attended))
-        return x + self.contract(F.gelu(self.expand(self.ff_norm(x))))
+    def __call__[Batch: IntVar, Beat: IntVar](
+        self, x: Array[[Batch, Beat, 48]], *, causal: bool
+    ) -> Array[[Batch, Beat, 48]]:
+        qkv = self.qkv(self.attn_norm(x))
+        batch, beats, _ = x.shape
+        q = qkv[:, :, :48].reshape(batch, beats, 3, 16)
+        k = qkv[:, :, 48:96].reshape(batch, beats, 3, 16)
+        v = qkv[:, :, 96:].reshape(batch, beats, 3, 16)
+        attended = nn.dot_product_attention(q, k, v, is_causal=causal)
+        x = x + self.mix(attended.reshape(batch, beats, 48))
+        expanded = self.expand(self.ff_norm(x))
+        return x + self.contract(nn.gelu(expanded, approximate=False))
 
 
-class NoteTransformer(nn.Module):
+def _attention_block(key: Array[[]]) -> AttentionBlock:
+    qkv, mix, expand, contract = random.split(key, 4)
+    return AttentionBlock(
+        _layer_norm(), _linear(qkv, 48, 144), _linear(mix, 48, 48),
+        _layer_norm(), _linear(expand, 48, 96), _linear(contract, 96, 48),
+    )
+
+
+@register_dataclass
+@dataclass(frozen=True)
+class NoteTransformer:
     """Same backbone for both objectives; only attention direction changes."""
 
-    def __init__(self, context: int, *, causal: bool):
-        super().__init__()
-        self.embedding = nn.Embedding(INPUT_VOCAB, 48)
-        self.position = nn.Embedding(context, 48)
-        self.block1 = AttentionBlock(causal)
-        self.block2 = AttentionBlock(causal)
-        self.final_norm = nn.LayerNorm(48)
-        self.pitch_head = nn.Linear(48, PITCHES)
+    embedding: Array[[130, 48]]
+    position: Array[[int, 48]]
+    block1: AttentionBlock
+    block2: AttentionBlock
+    final_norm: LayerNorm
+    pitch_head: Linear[48, 128]
+    causal: bool = field(metadata={"static": True})
 
-    def forward[Batch: IntVar, Beat: IntVar](
-        self,
-        notes: Tensor[[Batch, Beat]],
-    ) -> Tensor[[Batch, Beat, 128]]:
-        # This is position in a randomly cropped window, not beat/bar/phrase phase.
-        position = torch.arange(notes.shape[1], device=notes.device)
-        x = self.embedding(notes) + self.position(position)
-        return self.pitch_head(self.final_norm(self.block2(self.block1(x))))
+    def __call__[Batch: IntVar, Beat: IntVar](
+        self, notes: Array[[Batch, Beat]]
+    ) -> Array[[Batch, Beat, 128]]:
+        # This is position within a crop, not beat/bar/phrase phase.
+        beats = notes.shape[1]
+        if beats > self.position.shape[0]:
+            raise ValueError("sequence exceeds transformer context")
+        x = self.embedding[notes] + self.position[jnp.arange(beats)]
+        x = self.block1(x, causal=self.causal)
+        x = self.block2(x, causal=self.causal)
+        return self.pitch_head(self.final_norm(x))
 
 
-def make_model(name: str, context: int) -> nn.Module:
+def make_model(name: str, context: int, key: Array[[]]) -> PitchModel:
+    if context < 1:
+        raise ValueError("context must be positive")
     match name:
         case "mlp":
-            return HistoryMLP(context)
+            embedding, hidden, output = random.split(key, 3)
+            return HistoryMLP(
+                random.normal(embedding, (INPUT_VOCAB, 12)),
+                _linear(hidden, context * 12, 64),
+                _linear(output, 64, PITCHES),
+                context,
+            )
         case "gru":
-            return NoteGRU()
+            embedding, inputs, states, output = random.split(key, 4)
+            return NoteGRU(
+                random.normal(embedding, (INPUT_VOCAB, 32)),
+                _linear(inputs, 32, 192, init_width=64),
+                _linear(states, 64, 192, init_width=64),
+                _linear(output, 64, PITCHES),
+            )
         case "gpt" | "diffusion":
-            return NoteTransformer(context, causal=name == "gpt")
+            embedding, position, block1, block2, output = random.split(key, 5)
+            return NoteTransformer(
+                random.normal(embedding, (INPUT_VOCAB, 48)),
+                random.normal(position, (context, 48)),
+                _attention_block(block1),
+                _attention_block(block2),
+                _layer_norm(),
+                _linear(output, 48, PITCHES),
+                name == "gpt",
+            )
         case _:
             raise ValueError(f"unexpected model: {name}")

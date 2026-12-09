@@ -8,18 +8,19 @@ from pathlib import Path
 from time import perf_counter
 from typing import TYPE_CHECKING
 
-import torch
-from torch import Tensor
+from jax import Array, lax
+from jax import numpy as jnp
 
 from .backward_audition import sounding_chart
-from .models import BOS, make_model
+from .checkpoint import load_model
+from .models import BOS
 from .prepare import Chord
 from .steer import (
     AUTUMN_LEAVES_CHORUS_START,
-    Harmony,
-    NoteRule,
     PITCHES,
     PLAYABLE,
+    Harmony,
+    NoteRule,
     PracticeBar,
     Sampler,
     accompaniment,
@@ -34,25 +35,24 @@ if TYPE_CHECKING:
 
 
 def steps[Sample: IntVar](
-    previous: Tensor[[Sample]], _chord: Chord, _beat: int
-) -> Tensor[[Sample, 128]]:
-    distance = (PITCHES - previous[:, None]).abs()
+    previous: Array[[Sample]], _chord: Chord, _beat: int
+) -> Array[[Sample, 128]]:
+    distance = jnp.abs(PITCHES - previous[:, None])
     return ((1 <= distance) & (distance <= 2)) | (previous[:, None] == BOS)
 
 
 def triad_only[Sample: IntVar](
-    previous: Tensor[[Sample]], chord: Chord, _beat: int
-) -> Tensor[[Sample, 128]]:
-    allowed = torch.zeros(12, dtype=torch.bool)
-    allowed[triad(chord)] = True
-    return allowed[PITCHES % 12].expand(previous.shape[0], -1)
+    previous: Array[[Sample]], chord: Chord, _beat: int
+) -> Array[[Sample, 128]]:
+    allowed = jnp.isin(PITCHES % 12, jnp.asarray(triad(chord)))
+    return jnp.broadcast_to(allowed, (previous.shape[0], 128))
 
 
 def triad_with_approach[Sample: IntVar](
-    previous: Tensor[[Sample]], chord: Chord, beat: int
-) -> Tensor[[Sample, 128]]:
+    previous: Array[[Sample]], chord: Chord, beat: int
+) -> Array[[Sample, 128]]:
     if beat == 3:  # zero-based beat index
-        return torch.ones((previous.shape[0], 128), dtype=torch.bool)
+        return jnp.ones((previous.shape[0], 128), dtype=jnp.bool_)
     return triad_only(previous, chord, beat)
 
 
@@ -80,7 +80,7 @@ def strategic_plan(block: int, bars: int) -> tuple[list[PracticeBar], list[str]]
 
 
 def validate_clips(
-    clips: Tensor,
+    clips: Array,
     chart: list[list[Chord]],
     rule: NoteRule | None = None,
     *,
@@ -89,19 +89,26 @@ def validate_clips(
     harmony = sounding_chart(chart)
     if clips.shape[1] != len(harmony) or not bool(PLAYABLE[clips].all()):
         raise ValueError("wrong length or unplayable pitch")
-    previous = torch.cat((torch.full_like(clips[:, :1], BOS), clips[:, :-1]), dim=1)
+    previous = jnp.concatenate(
+        (jnp.full_like(clips[:, :1], BOS), clips[:, :-1]), axis=1
+    )
     for pos, chord in enumerate(harmony):
         current_rule = plan[pos // 4].rule if plan is not None else rule
         if current_rule is None:
             continue
-        passed = current_rule(previous[:, pos], chord, pos % 4).gather(
-            1, clips[:, pos : pos + 1]
+        index = jnp.asarray(pos)
+        previous_pitch = lax.dynamic_index_in_dim(
+            previous, index, axis=1, keepdims=False
+        )
+        pitch = lax.dynamic_slice_in_dim(clips, index, 1, axis=1)
+        passed = jnp.take_along_axis(
+            current_rule(previous_pitch, chord, pos % 4), pitch, axis=1
         )
         if not bool(passed.all()):
             raise ValueError(f"rule violation at quarter-note index {pos}")
 
 
-def nontriad_on_four(clips: Tensor, chart: list[list[Chord]]) -> float:
+def nontriad_on_four(clips: Array, chart: list[list[Chord]]) -> float:
     notes = clips[:, 3::4].tolist()
     triads = [triad(bar[3]) for bar in chart[:-1]]
     total = sum(
@@ -112,35 +119,21 @@ def nontriad_on_four(clips: Tensor, chart: list[list[Chord]]) -> float:
     return round(100 * total / (len(notes) * len(triads)), 1)
 
 
-@torch.inference_mode()
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scores", type=Path)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
-    torch.set_num_threads(2)
     info = json.loads((args.checkpoint / "metrics.json").read_text())
     scores = full_bars(args.scores)
     harmony = Harmony(
         [bars for tune, bars in scores.items() if tune not in info["held_out_groups"]]
     )
     chart = chart_excerpt(scores["Autumn-Leaves"], AUTUMN_LEAVES_CHORUS_START)
-    model = make_model("gpt", info["context"])
-    model.load_state_dict(
-        torch.load(args.checkpoint / "gpt.pt", weights_only=True, map_location="cpu")
-    )
+    model = load_model(args.checkpoint, "gpt", info["context"])
     sampler = Sampler(model, info["context"], harmony, 96)
-    bos = torch.full((8, 1), BOS)
-    opening = chart[0][0]
-    weights = (
-        sampler.probabilities(bos)
-        * harmony.weights(opening, 0)
-        * triad_only(bos[:, 0], opening, 0)
-    )
-    initial = torch.cat(
-        (bos, sampler.draw(weights, torch.Generator().manual_seed(617))), dim=1
-    )
+    initial = sampler.initial(chart, 8, 617, rule=triad_only)
     collections = []
     report = dict(
         tune="Autumn Leaves",
@@ -154,16 +147,17 @@ def main() -> None:
         clips, ess = sampler.bridges(
             initial, chart, seed=619, targets=None, harmonic_fills=True, rule=rule
         )
+        clips.block_until_ready()
         elapsed = perf_counter() - start
         validate_clips(clips, chart, rule)
-        jump = clips.diff(dim=1).abs()
+        jump = jnp.abs(jnp.diff(clips, axis=1))
         collections.append(dict(label=label, clips=clips.tolist()))
         row = dict(
             id=name,
             label=label,
             seconds=round(elapsed, 2),
             effective_proposals=round(ess, 1),
-            maximum_interval=int(jump.max().item()),
+            maximum_interval=int(jump.max()),
             beat4_nontriad_pct=nontriad_on_four(clips, chart),
             **metrics(clips, chart),
         )

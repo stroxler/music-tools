@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from torch import Tensor
+from jax import Array, numpy as jnp
 
 from .models import note_losses
 
@@ -13,9 +13,9 @@ if TYPE_CHECKING:
 
 
 def score_batch[Clip: IntVar, Beat: IntVar](
-    logits: Tensor[[Clip, Beat, 128]],
-    pitches: Tensor[[Clip, Beat]],
-    scored: Tensor[[Clip, Beat]],
+    logits: Array[[Clip, Beat, 128]],
+    pitches: Array[[Clip, Beat]],
+    scored: Array[[Clip, Beat]],
 ) -> tuple[float, int]:
     """Return summed nats and the count of valid positions, not a batch mean.
 
@@ -31,4 +31,4 @@ def score_batch[Clip: IntVar, Beat: IntVar](
             "Expected logits [Clip, Beat, 128] and pitches/scored [Clip, Beat]"
         )
     losses = note_losses(logits, pitches)
-    return (losses * scored).sum().item(), int(scored.sum().item())
+    return float(jnp.where(scored, losses, 0.0).sum()), int(scored.sum())
