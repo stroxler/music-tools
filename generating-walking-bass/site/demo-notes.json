@@ -1,0 +1,81 @@
+{
+  "restricted-practice": {
+    "title": "Restricted practice",
+    "intro": "One frozen GPT and four ways to practice the same Autumn Leaves chorus. Pick the same clip number when comparing settings.",
+    "settings": {
+      "Soft landing · unrestricted": "The model can use any playable pitch. Chord and beat weights favor likely notes; the sampler gives more weight to bar fills that lead into a plausible next downbeat. Use this as the reference for the hard restrictions.",
+      "Steps only · semitone or whole tone": "Every note must move one or two semitones from the previous note, including across barlines. No repeats or larger leaps. This is chromatic stepwise practice, not a restriction to the notes of one scale.",
+      "Triad notes only": "Every note must be in the local chord triad, including the next chorus's first beat. Repeats and leaps are allowed. Use this to practice outlining a moving chord progression with root, third, and fifth.",
+      "Triad notes · beat 4 free": "Beats one through three stay inside the local triad. Beat four is free of the hard triad rule but still gets chord-and-beat weights. Listen for an outside note that pulls the line into the next chord."
+    }
+  },
+  "harmonic-steering": {
+    "title": "Chord and beat guidance",
+    "intro": "The same pitch-only GPT gets more musical information at decoding time. No retraining is needed.",
+    "settings": {
+      "Range only": "After the common starting note, the GPT simply samples within the playable range. It does not see the chart. The chord pad is an accompaniment so you can hear where the line does and does not fit.",
+      "Chord only · note by note": "At each beat, multiply the GPT's probabilities by a pitch-class table fitted to the current chord quality. The table is the same on all four beats. The register prior acts at downbeats.",
+      "Chord + beat · note by note": "The quality table now has a different row for each beat of the bar. Listen for how the line treats beat one versus beat four. It still does not plan a whole bar ahead.",
+      "Soft landing · bar by bar": "Sample 96 three-note fills and prefer fills that give the model more probability on desirable next-bar pitches. The next downbeat is preferred, not fixed to one note.",
+      "Fixed skeleton · pure GPT": "The Markov planner picks a sequence of downbeats first; GPT proposes the intervening notes without chord weights on those fills. The next anchor pitch is fixed.",
+      "Fixed skeleton · chord + beat": "The exact same downbeats as the pure GPT setting, with chord-and-beat weights on the notes in between. Keep the clip number fixed for an audible comparison."
+    }
+  },
+  "strategic-practice": {
+    "title": "Four-bar practice: switch strategies",
+    "intro": "Practice switching strategies every four bars: triads → steps → crunchy triads → unrestricted. The history carries across each change; the bar guide shows where the next rule starts.",
+    "default_setting": "Strategic practice · 4-bar blocks",
+    "settings": {
+      "Free beat 4 · with chord weights (baseline)": "Use triad notes on beats one through three. The hard mask lifts on beat four, but the current chord still softly favors some pitches there.",
+      "Crunchy triad · no beat-4 chord weights": "Also remove the current chord's soft weight on beat four. The model still observes the bass range and is rewarded for leading into the next bar.",
+      "Strategic practice · 2-bar blocks": "Cycle quickly through triads, steps, crunchy triads, and unrestricted soft landing. The incoming block owns the downbeat, so the change of rule is audible at the barline.",
+      "Strategic practice · 4-bar blocks": "Run the same four ideas in longer phrases. Follow the bar guide below, and listen to how the preceding phrase sets up the new rule."
+    }
+  },
+  "forward-backward": {
+    "title": "Forward and backward generation",
+    "intro": "GRU and GPT fill the same downbeat skeleton in opposite directions. All clips are displayed and played forward.",
+    "settings": {
+      "GRU · forward": "The recurrent state summarizes notes heard so far. Generate left to right toward the next pinned downbeat. Compare with the backward GRU using the same clip number.",
+      "GRU · backward": "Train a GRU on reversed windows. Fill right to left from the end of the phrase toward the previous anchor, then flip back to playing order.",
+      "GPT · forward": "Causal attention looks at earlier notes. Generate each fill in playing order with chord and beat weights, scoring proposals against the next fixed note.",
+      "GPT · backward": "Causal attention is trained on reversed windows. While generating, it sees the notes that will come later in playback. After reversing the output, compare how the line approaches the same downbeat."
+    }
+  },
+  "diffusion-bridges": {
+    "title": "Diffusion fills between fixed notes",
+    "intro": "Keep the clip number fixed: every setting plays the same sequence of downbeats. Only the notes between them change.",
+    "settings": {
+      "Diffusion · playable range only": "The denoiser sees pinned downbeats on both sides of masked notes, then reveals fills in rounds. The generated pitches must fit the bass range, but the fills do not get chord weights.",
+      "Diffusion · chord + beat": "The same masked model with the same anchors, plus chord-and-beat weights on each reveal. Compare with range-only diffusion to hear the effect of guidance.",
+      "Forward GPT · chord + beat": "The causal model fills from earlier notes to later ones, with the same anchors and harmonic weights. It scores candidate fills by their probability of reaching the fixed note. The two decoders are not doing identical inference."
+    }
+  },
+  "diffusion-reveal-order": {
+    "title": "Diffusion reveal order",
+    "intro": "The frozen denoiser can fill in any order. Compare what changes when it sees the downbeats early, sees them late, or fills a bar in parallel.",
+    "settings": {
+      "Noodle · original random reveal": "The range-only original baseline. Start with a random reveal order and extend the line using overlapping contexts, without chord guidance.",
+      "Noodle · random reveal (same windows)": "Random reveal without chord guidance, on the common overlapping-window layout. This is the closer control for the ordered schedules.",
+      "Noodle · powers of two": "Reveal widely separated notes first, then successively fill at 8-, 4-, 2-, and 1-beat spacing. Each round conditions on the notes already revealed.",
+      "Noodle · powers of two + 2-bar refinement": "Start with the coarse-to-fine result, then remask and refill two bars at a time. The last downbeat stays put during the refinement.",
+      "Noodle · 2–3–4 together": "Hold the shared downbeat skeleton fixed. Beats two through four are drawn from the very same partial line, so they cannot see the other notes just drawn in that round.",
+      "Noodle · 2 → 3 → 4": "Use the same anchors as the parallel fill, but reveal beats two, three, then four. Each new revealed beat becomes context for the next.",
+      "Noodle · 4 → 3 → 2": "Fill from the end of each bar back toward the downbeat. The denoiser can see notes on both sides even though the within-bar reveal order is reversed.",
+      "Noodle · 3 → 2 → 4": "Reveal the middle beat first, then use it as additional context for the neighboring beats. The downbeats stay fixed.",
+      "Harmony · downbeats first": "Use chord-and-beat weights and reveal downbeats early, giving the fill notes harmonic targets to lead into. These downbeats are generated, not taken from the Markov skeleton.",
+      "Harmony · downbeats last (control)": "Use the same harmonic guidance, but reveal the downbeats after the other beats. Compare to downbeats-first to hear the effect of ordering.",
+      "Harmony · fixed Markov skeleton, beat 3 first": "Use a predefined downbeat skeleton and reveal beat three before two and four, with chord-and-beat weights on the fills."
+    }
+  },
+  "training": {
+    "title": "Hear the four models before steering",
+    "intro": "These are raw 32-note samples without a chord chart, range filter, or practice rules. They are a starting point, not finished practice etudes.",
+    "settings": {
+      "History MLP": "Embedding plus a small feed-forward network. It sees a fixed window of earlier notes and learns local pitch patterns.",
+      "GRU": "A recurrent hidden state carries information along the line. Each update decides what to keep, what to replace, and what pitch to predict next.",
+      "Tiny GPT": "Causal attention mixes information from earlier notes in a 32-note window. These clips show what the model learned from pitches alone, before seeing any chart.",
+      "Masked diffusion": "A bidirectional Transformer starts from masked notes and reveals pitches in rounds. Its training task is to recover missing notes, not predict the next note left to right."
+    }
+  }
+}
