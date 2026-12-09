@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Four tiny CPU music models, a jazz standard, and a hands-on look at how statistics and shape types help steer generation.">
+<title>Walking Bass Lab</title>
+<link rel="stylesheet" href="../viewer/lab.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><nav aria-label="Main navigation">
+  <a class="brand" href="index.html">Walking Bass Lab</a>
+  <a href="#demos">Demos</a><a href="#models">Models</a><a href="#steering">Steering</a><a href="#shapes">Shapes</a><a href="#bibliography">Bibliography</a>
+</nav></header>
+<main id="main">
+<header class="hero">
+  <p class="eyebrow">A small AI project you can run on a laptop</p>
+  <h1>How do you teach a model to walk?</h1>
+  <p class="lede">A walking bassline moves one beat at a time, outlining the chords and leading the ear into the next bar. We tried a small experiment: learn the motion from pitch sequences, then use the chord chart to steer the same model toward different practice goals.</p>
+  <p><a class="button" href="../viewer/index.html?demo=strategic-practice">Hear the four-bar strategy switch</a> <a class="jump" href="../viewer/index.html?demo=restricted-practice">Compare individual restrictions</a></p>
+</header>
+<section id="demos" aria-labelledby="demo-title">
+  <p class="eyebrow">01 / Listen</p>
+  <h2 id="demo-title">Same tune, different instructions</h2>
+  <p>Start with the restricted practice demo. Compare the unrestricted line with the steps-only and triad-only lines. The checkpoint stays the same; what changes is which notes the decoder is allowed to choose. The charted auditions play a 32-bar <em>Autumn Leaves</em> chorus and its next downbeat. That last note lets you hear where the line was headed.</p>
+  <div class="cards">$demos</div>
+</section>
+<section id="models" aria-labelledby="model-title">
+  <p class="eyebrow">02 / Train</p>
+  <h2 id="model-title">Four ways to predict a pitch</h2>
+  <p>From <a href="#ref-filobass">FiloBass</a> scores, we keep the sounding concert MIDI pitch at each quarter note. Rests split the sequence; rhythm, articulation, and chord names are not model inputs. The training run used 48 scores (38 train, 10 held out), 32-note windows, and transposition on training examples only. We used two CPU threads; the four-model run took 2 minutes 19 seconds on one M1 Max. See the <a href="training-curves.html">recorded loss curves</a> and <a href="../viewer/index.html?demo=training">raw samples</a>, <a href="$code/walking_bass/prepare.py">score parser</a>, and <a href="$code/walking_bass/train.py">trainer</a>.</p>
+  <p>For each sequence, the first three models produce one distribution over 128 MIDI pitches per beat. Given \(x_t\), the pitch on beat \(t\), the causal objective trains on the average next-note surprise:</p>
+  \[\mathcal L_{\mathrm{next}} = -\frac{1}{T}\sum_{t=1}^{T}\log p_\theta(x_t \mid x_{<t}).\]
+  <dl class="models">
+    <dt>History MLP · a fixed window</dt>
+    <dd>Embed the last \(K\) pitches, concatenate them in time order, and map that vector to 128 scores. With \(e\) the pitch embedding, one hidden layer computes the logits \(z_t\):
+      \[z_t = W_2\,\mathrm{GELU}\!\left(W_1 [e(x_{t-K});\ldots;e(x_{t-1})]+b_1\right)+b_2.\]
+      <a href="$code/walking_bass/models.py#L35">Code</a> · <a href="#ref-bengio">Neural language model background</a>
+    </dd>
+    <dt>GRU · a running summary</dt>
+    <dd>Update one hidden state per beat: \(h_t=\mathrm{GRU}(e(x_{t-1}),h_{t-1})\). Gates let the network retain or replace information from the prefix. A linear layer turns \(h_t\) into pitch logits.
+      <details><summary>What the gates do</summary>
+      <p>Let \(u_t=e(x_{t-1})\). The reset gate \(r_t\) and update gate \(z_t\) are learned sigmoid functions of \(u_t\) and \(h_{t-1}\), so each coordinate is between zero and one. In PyTorch's GRU, the reset gate scales the transformed old state in the candidate \(\tilde h_t\), and the update gate mixes the old and candidate states coordinate by coordinate:</p>
+      \[\tilde h_t = \tanh\!\left(Wu_t+b+r_t\odot(Uh_{t-1}+c)\right),\qquad h_t=z_t\odot h_{t-1}+(1-z_t)\odot\tilde h_t.\]
+      </details>
+      <a href="$code/walking_bass/models.py#L56">Code</a> · <a href="#ref-gru">Cho et al.</a> · <a href="https://docs.pytorch.org/docs/stable/generated/torch.nn.GRU.html">PyTorch GRU equations</a>
+    </dd>
+    <dt>Tiny GPT · attention over the prefix</dt>
+    <dd>Each beat attends to allowed positions in the shifted input. This run uses two Transformer blocks, three heads, and 16 channels per head. \(M\) is zero for allowed query/key pairs and negative infinity for future keys:
+      \[\operatorname{Attention}(Q,K,V)=\operatorname{softmax}\!\left(\frac{QK^\top}{\sqrt{d_h}}+M\right)V.\]
+      <a href="$code/walking_bass/models.py#L73">Code</a> · <a href="#ref-transformer">Vaswani et al.</a> · <a href="#ref-nanogpt">nanoGPT</a>
+    </dd>
+    <dt>Masked diffusion · fill in the blanks</dt>
+    <dd>Use the same Transformer backbone without the causal mask. Hide a subset \(H\) of beats during training; the model uses visible notes on both sides. If \(\tilde{x}\) is the masked line, the loss ignores visible beats:
+      \[\mathcal L_{\mathrm{mask}}=-\frac{1}{|H|}\sum_{t\in H}\log p_\theta(x_t\mid\tilde{x})\quad (|H|&gt;0).\]
+      At generation time we reveal notes in rounds, optionally keeping pinned notes fixed. The sampler is a simple approximation, not the full D3PM reverse process. Mask recovery and next-note prediction are different tasks, so the losses aren't a ranking across the two.
+      <a href="$code/walking_bass/diffusion.py">Code</a> · <a href="#ref-d3pm">Austin et al.</a>
+    </dd>
+  </dl>
+</section>
+<section id="steering" aria-labelledby="steering-title">
+  <p class="eyebrow">03 / Steer</p>
+  <h2 id="steering-title">Put the music theory in the decoder</h2>
+  <h3>Count first</h3>
+  <p>For a note with MIDI pitch \(n\) over a chord rooted at \(r\), count its relative pitch class \(d=(n-r)\bmod 12\) by chord quality and beat of the bar. That gives <code>[Quality, 4, 12]</code> counts. For quality \(q\) and beat \(b\), add twelve pseudo-observations distributed according to the beat-pooled prior \(\pi_q\), then normalize across pitch classes:</p>
+  \[P(d\mid q,b)=\frac{N_{qbd}+12\,\pi_q(d)}{\sum_j N_{qbj}+12}.\]
+  <p>Lift the 12 weights to 128 pitches by indexing with \((n-r)\bmod 12\). Octave-equivalent notes get the same harmonic weight; a separate three-register table can softly bias downbeats toward plausible absolute pitches. <a href="$code/walking_bass/pitch_statistics.py">Chord counts and smoothing</a> · <a href="$code/walking_bass/register_pitch.py">Register model</a></p>
+  <h3>Reweight, restrict, or pin</h3>
+  <p>At one beat, multiply the model probabilities by a nonnegative musical weight \(w(n)\) and a Boolean legality mask \(A(n)\), then renormalize across pitches. A positive weight favors a note; a zero mask forbids one. A triad mask allows only chord triad pitches; the steps mask allows a move of one or two semitones, not a repeated note. For a pinned downbeat we commit to one pitch instead. The Markov skeleton proposes those anchors one at a time, weighting by the interval from the previous downbeat, harmony, and register.</p>
+  \[q(n)=\frac{p_\theta(n\mid\mathrm{context})\,w(n)\,A(n)}{\sum_j p_\theta(j\mid\mathrm{context})\,w(j)\,A(j)}.\]
+  <h3>Look one bar ahead</h3>
+  <p>Sample several three-note fills for the current bar. For clip \(c\) and candidate \(k\), score how much next-note probability points toward a desirable landing. \(w_{cn}\) is the next-downbeat preference for pitch \(n\); let \(a_{ckn}\) exclude illegal arrivals before summing. Resample fills in proportion to this mass. This is finite-candidate lookahead, not exact sampling from the model conditioned on the whole chart.</p>
+  \[m_{ck} = \sum_{n=0}^{127} p_{ckn}\,w_{cn}\,a_{ckn}.\]
+  <p><a href="$code/walking_bass/steer.py">Lookahead and fixed anchors</a> · <a href="$code/walking_bass/practice.py">Practice masks</a> · <a href="$code/walking_bass/diffusion_bridges.py">Chord guidance for masked diffusion</a></p>
+</section>
+<section id="shapes" aria-labelledby="shape-title">
+  <p class="eyebrow">04 / Check</p>
+  <h2 id="shape-title">Shape types make the equation readable</h2>
+  <p>In the landing equation, <code>p</code> has shape <code>[Clip, Candidate, 128]</code> and <code>w</code> has shape <code>[Clip, 128]</code>. The second tensor needs a singleton <code>Candidate</code> axis so each clip shares its own weights across its fills. Summing over pitch leaves <code>[Clip, Candidate]</code>.</p>
+  <pre><code>return (next_pitch * endpoint_weight[:, None, :]).sum(dim=-1)</code></pre>
+  <p>That signature gives you and a coding agent something concrete to check: which axis is shared, broadcast, or reduced? Pyrefly catches a call that supplies three candidate rows where two clip rows are expected. If those extents happen to be equal, a shape checker cannot tell if the weights are associated with the wrong axis; a test that computes the sum one number at a time checks that. <a href="$code/walking_bass/probability.py">Typed kernel</a> · <a href="$code/docs/shape_errors.py">Intentional errors</a> · <a href="$code/tests/test_statistics.py">Scalar-oracle tests</a> · <a href="$code/walking_bass/jax_kernels.py">JAX companion with runtime shape checks</a></p>
+</section>
+<section id="bibliography" aria-labelledby="ref-title">
+  <p class="eyebrow">05 / Read</p>
+  <h2 id="ref-title">Bibliography</h2>
+  <ol class="references">
+    <li id="ref-filobass">Xavier Riley and Simon Dixon. <a href="https://doi.org/10.5281/zenodo.10069709"><cite>FiloBass: A Dataset and Corpus Based Study of Jazz Basslines</cite></a> (2023). Version 1.0.0, Zenodo; source of the training scores and demo chord chart.</li>
+    <li id="ref-bengio">Yoshua Bengio, Réjean Ducharme, Pascal Vincent, and Christian Jauvin. <a href="https://www.jmlr.org/papers/v3/bengio03a.html"><cite>A Neural Probabilistic Language Model</cite></a> (2003). An early fixed-context neural language model.</li>
+    <li id="ref-gru">Kyunghyun Cho et al. <a href="https://aclanthology.org/D14-1179/"><cite>Learning Phrase Representations using RNN Encoder–Decoder for Statistical Machine Translation</cite></a> (2014). The gated recurrent unit.</li>
+    <li id="ref-transformer">Ashish Vaswani et al. <a href="https://arxiv.org/abs/1706.03762"><cite>Attention Is All You Need</cite></a> (2017). Scaled dot-product attention and Transformer blocks.</li>
+    <li id="ref-nanogpt">Andrej Karpathy. <a href="https://github.com/karpathy/nanoGPT"><cite>nanoGPT</cite></a>. A reference implementation for the compact pre-norm GPT-style block.</li>
+    <li id="ref-d3pm">Jacob Austin et al. <a href="https://arxiv.org/abs/2107.03006"><cite>Structured Denoising Diffusion Models in Discrete State-Spaces</cite></a> (2021). Discrete corruption, including an absorbing mask state.</li>
+    <li id="ref-shape-tools"><a href="https://github.com/facebook/pyrefly">Pyrefly</a> and <a href="https://docs.kidger.site/jaxtyping/">jaxtyping</a>. The Torch code uses native Pyrefly shapes; companion JAX kernels check shapes at runtime.</li>
+  </ol>
+  <p class="credits">Player: <a href="https://www.vexflow.com/">VexFlow</a> notation and Frank Wen’s FluidR3 GM upright and fingered electric samples via <a href="https://gleitz.github.io/midi-js-soundfonts/">MIDI.js Soundfonts</a> (<a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a>). The auditions are generated pitches, not FiloBass audio or transcriptions.</p>
+</section>
+</main>
+<footer><a href="#main">Back to top ↑</a> <span>GitHub code links target the planned merge location.</span></footer>
+</body>
+</html>

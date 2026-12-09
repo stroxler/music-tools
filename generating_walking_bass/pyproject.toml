@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "walking-bass-lab"
+version = "0.1.0"
+description = "Shape-typed CPU models and constrained walking bass"
+requires-python = ">=3.12"
+dependencies = ["torch>=2.7,<3"]
+
+[project.optional-dependencies]
+dev = ["pyrefly==1.5.2", "pyrefly-torch-stubs==1.5.2", "pytest>=8"]
+jax = ["jax>=0.5.3,<0.11", "jaxtyping>=0.3.2,<0.4", "beartype>=0.20,<1"]
+
+[tool.setuptools.packages.find]
+include = ["walking_bass*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.pyrefly]
+project-includes = ["walking_bass/**/*.py", "tests/**/*.py"]
+preset = "default"
+
+[tool.ruff.format]
+quote-style = "double"
