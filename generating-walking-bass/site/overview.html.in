@@ -29,27 +29,27 @@
 <section id="models" aria-labelledby="model-title">
   <p class="eyebrow">02 / Train</p>
   <h2 id="model-title">Four ways to predict a pitch</h2>
-  <p>From <a href="#ref-filobass">FiloBass</a> scores, we keep the sounding concert MIDI pitch at each quarter note. Rests split the sequence; rhythm, articulation, and chord names are not model inputs. The training run used 48 scores (38 train, 10 held out), 32-note windows, and transposition on training examples only. We used two CPU threads; the four-model run took 2 minutes 19 seconds on one M1 Max. See the <a href="training-curves.html">recorded loss curves</a> and <a href="../viewer/index.html?demo=training">raw samples</a>, <a href="$code/walking_bass/prepare.py">score parser</a>, and <a href="$code/walking_bass/train.py">trainer</a>.</p>
+  <p>From <a href="#ref-filobass">FiloBass</a> scores, we keep the sounding concert MIDI pitch at each quarter note. Rests split the sequence; rhythm, articulation, and chord names are not model inputs. The training run used 48 scores (38 train, 10 held out), 32-note windows, and transposition on training examples only. $snapshot_origin See the <a href="training-curves.html">recorded loss curves</a> and <a href="../viewer/index.html?demo=training">raw samples</a>, <a href="$code/walking_bass/prepare.py">score parser</a>, and <a href="$code/walking_bass/train.py">JAX trainer</a>.</p>
   <p>For each sequence, the first three models produce one distribution over 128 MIDI pitches per beat. Given \(x_t\), the pitch on beat \(t\), the causal objective trains on the average next-note surprise:</p>
   \[\mathcal L_{\mathrm{next}} = -\frac{1}{T}\sum_{t=1}^{T}\log p_\theta(x_t \mid x_{<t}).\]
   <dl class="models">
     <dt>History MLP · a fixed window</dt>
     <dd>Embed the last \(K\) pitches, concatenate them in time order, and map that vector to 128 scores. With \(e\) the pitch embedding, one hidden layer computes the logits \(z_t\):
       \[z_t = W_2\,\mathrm{GELU}\!\left(W_1 [e(x_{t-K});\ldots;e(x_{t-1})]+b_1\right)+b_2.\]
-      <a href="$code/walking_bass/models.py#L35">Code</a> · <a href="#ref-bengio">Neural language model background</a>
+      <a href="$code/walking_bass/models.py#L67">Code</a> · <a href="#ref-bengio">Neural language model background</a>
     </dd>
     <dt>GRU · a running summary</dt>
     <dd>Update one hidden state per beat: \(h_t=\mathrm{GRU}(e(x_{t-1}),h_{t-1})\). Gates let the network retain or replace information from the prefix. A linear layer turns \(h_t\) into pitch logits.
       <details><summary>What the gates do</summary>
-      <p>Let \(u_t=e(x_{t-1})\). The reset gate \(r_t\) and update gate \(z_t\) are learned sigmoid functions of \(u_t\) and \(h_{t-1}\), so each coordinate is between zero and one. In PyTorch's GRU, the reset gate scales the transformed old state in the candidate \(\tilde h_t\), and the update gate mixes the old and candidate states coordinate by coordinate:</p>
+      <p>Let \(u_t=e(x_{t-1})\). The reset gate \(r_t\) and update gate \(z_t\) are learned sigmoid functions of \(u_t\) and \(h_{t-1}\), so each coordinate is between zero and one. In this GRU, the reset gate scales the transformed old state in the candidate \(\tilde h_t\), and the update gate mixes the old and candidate states coordinate by coordinate:</p>
       \[\tilde h_t = \tanh\!\left(Wu_t+b+r_t\odot(Uh_{t-1}+c)\right),\qquad h_t=z_t\odot h_{t-1}+(1-z_t)\odot\tilde h_t.\]
       </details>
-      <a href="$code/walking_bass/models.py#L56">Code</a> · <a href="#ref-gru">Cho et al.</a> · <a href="https://docs.pytorch.org/docs/stable/generated/torch.nn.GRU.html">PyTorch GRU equations</a>
+      <a href="$code/walking_bass/models.py#L88">Code</a> · <a href="#ref-gru">Cho et al.</a> · <a href="https://docs.pytorch.org/docs/stable/generated/torch.nn.GRU.html">PyTorch GRU equations</a>
     </dd>
     <dt>Tiny GPT · attention over the prefix</dt>
     <dd>Each beat attends to allowed positions in the shifted input. This run uses two Transformer blocks, three heads, and 16 channels per head. \(M\) is zero for allowed query/key pairs and negative infinity for future keys:
       \[\operatorname{Attention}(Q,K,V)=\operatorname{softmax}\!\left(\frac{QK^\top}{\sqrt{d_h}}+M\right)V.\]
-      <a href="$code/walking_bass/models.py#L73">Code</a> · <a href="#ref-transformer">Vaswani et al.</a> · <a href="#ref-nanogpt">nanoGPT</a>
+      <a href="$code/walking_bass/models.py#L151">Code</a> · <a href="#ref-transformer">Vaswani et al.</a> · <a href="#ref-nanogpt">nanoGPT</a>
     </dd>
     <dt>Masked diffusion · fill in the blanks</dt>
     <dd>Use the same Transformer backbone without the causal mask. Hide a subset \(H\) of beats during training; the model uses visible notes on both sides. If \(\tilde{x}\) is the masked line, the loss ignores visible beats:
@@ -79,7 +79,7 @@
   <h2 id="shape-title">Shape types make the equation readable</h2>
   <p>In the landing equation, <code>p</code> has shape <code>[Clip, Candidate, 128]</code> and <code>w</code> has shape <code>[Clip, 128]</code>. The second tensor needs a singleton <code>Candidate</code> axis so each clip shares its own weights across its fills. Summing over pitch leaves <code>[Clip, Candidate]</code>.</p>
   <pre><code>return (next_pitch * endpoint_weight[:, None, :]).sum(dim=-1)</code></pre>
-  <p>That signature gives you and a coding agent something concrete to check: which axis is shared, broadcast, or reduced? Pyrefly catches a call that supplies three candidate rows where two clip rows are expected. If those extents happen to be equal, a shape checker cannot tell if the weights are associated with the wrong axis; a test that computes the sum one number at a time checks that. <a href="$code/walking_bass/probability.py">Typed kernel</a> · <a href="$code/docs/shape_errors.py">Intentional errors</a> · <a href="$code/tests/test_statistics.py">Scalar-oracle tests</a> · <a href="$code/walking_bass/jax_kernels.py">JAX companion with runtime shape checks</a></p>
+  <p>That signature gives you and a coding agent something concrete to check: which axis is shared, broadcast, or reduced? Pyrefly catches a call that supplies three candidate rows where two clip rows are expected. If those extents happen to be equal, a shape checker cannot tell if the weights are associated with the wrong axis; a test that computes the sum one number at a time checks that. <a href="$code/walking_bass/probability.py">Typed JAX kernel</a> · <a href="$code/docs/shape_errors.py">Intentional errors</a> · <a href="$code/tests/test_statistics.py">Scalar-oracle tests</a> · <a href="$code/with_torch/README.md">Torch reference</a></p>
 </section>
 <section id="bibliography" aria-labelledby="ref-title">
   <p class="eyebrow">05 / Read</p>
@@ -91,7 +91,7 @@
     <li id="ref-transformer">Ashish Vaswani et al. <a href="https://arxiv.org/abs/1706.03762"><cite>Attention Is All You Need</cite></a> (2017). Scaled dot-product attention and Transformer blocks.</li>
     <li id="ref-nanogpt">Andrej Karpathy. <a href="https://github.com/karpathy/nanoGPT"><cite>nanoGPT</cite></a>. A reference implementation for the compact pre-norm GPT-style block.</li>
     <li id="ref-d3pm">Jacob Austin et al. <a href="https://arxiv.org/abs/2107.03006"><cite>Structured Denoising Diffusion Models in Discrete State-Spaces</cite></a> (2021). Discrete corruption, including an absorbing mask state.</li>
-    <li id="ref-shape-tools"><a href="https://github.com/facebook/pyrefly">Pyrefly</a> and <a href="https://docs.kidger.site/jaxtyping/">jaxtyping</a>. The Torch code uses native Pyrefly shapes; companion JAX kernels check shapes at runtime.</li>
+    <li id="ref-shape-tools"><a href="https://github.com/pyrefly-org/pyrefly">Pyrefly</a> and <a href="https://pypi.org/project/jax-pyrefly-stubs/">jax-pyrefly-stubs</a>. The JAX implementation checks array shapes statically, without jaxtyping. The preserved Torch reference uses native Pyrefly shapes too.</li>
   </ol>
   <p class="credits">Player: <a href="https://www.vexflow.com/">VexFlow</a> notation and Frank Wen’s FluidR3 GM upright and fingered electric samples via <a href="https://gleitz.github.io/midi-js-soundfonts/">MIDI.js Soundfonts</a> (<a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a>). The auditions are generated pitches, not FiloBass audio or transcriptions.</p>
 </section>
